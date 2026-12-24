@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=75.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aerofleet-backend"
+version = "0.1.0"
+description = "AeroFleet drone fleet telemetry REST API and database layer (Milestone 1)"
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi>=0.168.4,<0.169",
+    "uvicorn[standard]>=0.58.0,<0.59",
+    "pydantic>=2.14.4,<3.0",
+    "pydantic-settings>=2.16.4,<3.0",
+    "email-validator>=2.4.0,<3.0",
+    "sqlalchemy[asyncio]>=2.0.59,<2.1",
+    "asyncpg>=0.32.0,<0.33",
+    "alembic>=1.20.1,<2.0",
+    "argon2-cffi>=25.1.0,<26.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.2.0,<10.0",
+    "pytest-asyncio>=1.5.0,<2.0",
+    "httpx>=0.29.0,<0.30",
+    "ruff>=0.17.8,<0.18",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+asyncio_default_test_loop_scope = "function"
+addopts = "-ra --strict-markers"
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+src = ["."]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC", "S"]
+ignore = ["B008"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app"]
+known-third-party = ["alembic"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106"]
+"alembic/versions/**" = ["E501"]
