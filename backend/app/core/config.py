@@ -2,12 +2,28 @@
 
 from functools import lru_cache
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 AppEnv = Literal["development", "test", "staging", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+
+
+def normalize_origin(raw_origin: str) -> str | None:
+    """Validate and normalize an HTTP(S) origin (no path, query, fragment, or userinfo)."""
+    stripped = raw_origin.strip()
+    if not stripped or stripped.lower() == "null":
+        return None
+    parts = urlsplit(stripped)
+    if parts.scheme not in {"http", "https"} or not parts.netloc:
+        return None
+    if "@" in parts.netloc:
+        return None
+    if parts.path not in {"", "/"} or parts.query or parts.fragment:
+        return None
+    return f"{parts.scheme.lower()}://{parts.netloc.lower()}"
 
 
 class Settings(BaseSettings):
@@ -34,16 +50,23 @@ class Settings(BaseSettings):
 
     api_key_pepper: SecretStr
 
-    telemetry_max_future_skew_seconds: int = Field(default=300, ge=0, le=86_400)
+    # JWT session authentication (HttpOnly cookie) and CSRF configuration.
+    jwt_secret_key: SecretStr
+    jwt_algorithm: Literal["HS256"] = "HS256"
+    jwt_access_token_expire_minutes: int = Field(default=60, ge=1, le=1440)
+    auth_cookie_name: str = "aerofleet_access_token"
+    csrf_cookie_name: str = "aerofleet_csrf_token"
+    auth_cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    auth_cookie_secure: bool | None = None
+    auth_cookie_domain: str | None = None
 
-    # Explicit browser origins allowed for CORS and WebSocket upgrades (empty = deny cross-origin).
+    telemetry_max_future_skew_seconds: int = Field(default=300, ge=0, le=86_400)
+    ws_revalidation_interval_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
+
+    # Explicit browser origins allowed for CORS, CSRF Origin checks, and WebSocket upgrades.
     cors_allowed_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
 
-    # Milestone 1 temporary bridge until JWT authentication is added in Milestone 4.
-    enable_dev_operator_context: bool = False
-    dev_operator_email: str | None = None
-
-    # Development-only seed script configuration.
+    # Development-only seed script configuration (not used for API authentication).
     dev_seed_operator_email: str | None = None
     dev_seed_operator_full_name: str = "Development Operator"
     dev_seed_operator_password: SecretStr | None = None
@@ -97,19 +120,25 @@ class Settings(BaseSettings):
 
         origins: list[str] = []
         for item in raw_items:
-            origin = item.strip().rstrip("/")
+            origin = item.strip()
             if not origin:
                 continue
-            if origin == "*":
+            if origin.rstrip("/") == "*":
                 raise ValueError("CORS_ALLOWED_ORIGINS must not contain wildcard '*'.")
             if not (origin.startswith("http://") or origin.startswith("https://")):
                 raise ValueError(
                     "Each entry in CORS_ALLOWED_ORIGINS must start with 'http://' or 'https://'."
                 )
-            origins.append(origin)
+            normalized = normalize_origin(origin)
+            if normalized is None:
+                raise ValueError(
+                    f"Invalid origin in CORS_ALLOWED_ORIGINS: {origin!r}. "
+                    "Must be scheme://host[:port] without path, query, fragment, or userinfo."
+                )
+            origins.append(normalized)
         return origins
 
-    @field_validator("dev_operator_email", "dev_seed_operator_email")
+    @field_validator("dev_seed_operator_email")
     @classmethod
     def normalize_optional_email(cls, value: str | None) -> str | None:
         if value is None:
@@ -117,34 +146,76 @@ class Settings(BaseSettings):
         normalized = value.strip().lower()
         return normalized or None
 
+    @field_validator("auth_cookie_name", "csrf_cookie_name")
+    @classmethod
+    def validate_cookie_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Cookie name must not be empty.")
+        return normalized
+
+    @field_validator("auth_cookie_domain")
+    @classmethod
+    def normalize_optional_domain(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        return normalized or None
+
     @field_validator("api_key_pepper")
     @classmethod
     def validate_api_key_pepper(cls, value: SecretStr) -> SecretStr:
         raw = value.get_secret_value()
-        if len(raw) < 32:
-            raise ValueError("API_KEY_PEPPER must be at least 32 characters long.")
+        if sum(not ch.isspace() for ch in raw) < 32:
+            raise ValueError("API_KEY_PEPPER must contain at least 32 non-whitespace characters.")
         return value
+
+    @field_validator("jwt_secret_key")
+    @classmethod
+    def validate_jwt_secret_key(cls, value: SecretStr) -> SecretStr:
+        raw = value.get_secret_value()
+        if sum(not ch.isspace() for ch in raw) < 32:
+            raise ValueError("JWT_SECRET_KEY must contain at least 32 non-whitespace characters.")
+        return value
+
+    @property
+    def effective_auth_cookie_secure(self) -> bool:
+        """Resolve Secure cookie flag (defaults to True in staging/production)."""
+        if self.auth_cookie_secure is not None:
+            return self.auth_cookie_secure
+        return self.app_env in {"staging", "production"}
+
+    @property
+    def auth_cookie_path(self) -> str:
+        """Scope session and CSRF cookies to the API prefix."""
+        return self.api_v1_prefix or "/"
 
     @model_validator(mode="after")
     def enforce_environment_safety(self) -> "Settings":
+        pepper = self.api_key_pepper.get_secret_value()
+        jwt_secret = self.jwt_secret_key.get_secret_value()
+
+        if jwt_secret == pepper:
+            raise ValueError("JWT_SECRET_KEY must be distinct from API_KEY_PEPPER.")
+
+        if self.auth_cookie_name == self.csrf_cookie_name:
+            raise ValueError("AUTH_COOKIE_NAME and CSRF_COOKIE_NAME must be distinct.")
+
         if self.app_env in {"production", "staging"}:
-            if self.enable_dev_operator_context:
-                raise ValueError(
-                    "ENABLE_DEV_OPERATOR_CONTEXT cannot be enabled outside development/test."
-                )
-            pepper = self.api_key_pepper.get_secret_value()
             if "CHANGE_ME" in pepper.upper():
                 raise ValueError("API_KEY_PEPPER must not use a placeholder value.")
+            if "CHANGE_ME" in jwt_secret.upper():
+                raise ValueError("JWT_SECRET_KEY must not use a placeholder value.")
             if "CHANGE_ME" in self.database_url.upper():
                 raise ValueError("DATABASE_URL must not use a placeholder value.")
+            if self.auth_cookie_secure is False:
+                raise ValueError("AUTH_COOKIE_SECURE must be true in staging/production.")
+
+        if self.auth_cookie_samesite == "none" and not self.effective_auth_cookie_secure:
+            raise ValueError("AUTH_COOKIE_SECURE must be true when AUTH_COOKIE_SAMESITE is 'none'.")
 
         if self.app_env == "production" and self.debug:
             raise ValueError("DEBUG cannot be enabled in production.")
-
-        if self.enable_dev_operator_context and not self.dev_operator_email:
-            raise ValueError(
-                "DEV_OPERATOR_EMAIL must be set when ENABLE_DEV_OPERATOR_CONTEXT is true."
-            )
 
         return self
 

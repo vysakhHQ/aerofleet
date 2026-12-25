@@ -1,10 +1,11 @@
-"""Integration tests for WebSocket live telemetry, auth, isolation, and cleanup."""
+"""Integration tests for WebSocket JWT cookie auth, origin checks, isolation, and cleanup."""
 
 import asyncio
 import uuid
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
+import jwt
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -12,9 +13,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.websockets import WebSocketDisconnect
 
 from app.api.deps import get_db_session
+from app.api.v1 import ws as ws_module
 from app.core.config import Settings, get_settings
 from app.core.realtime import TelemetryBroadcaster
-from app.core.security import hash_password
+from app.core.security import create_access_token, derive_csrf_token, hash_password
 from app.main import create_app
 from app.models.drone import Drone
 from app.models.telemetry import Telemetry
@@ -23,23 +25,24 @@ from app.schemas.telemetry import TelemetryIngestRequest
 from app.services.telemetry_service import TelemetryService
 
 _ALLOWED_ORIGIN = "http://127.0.0.1:5173"
+_TEST_PEPPER = "ws-integration-test-pepper-at-least-32-chars"
+_TEST_JWT_SECRET = "ws-integration-test-jwt-secret-at-least-32-c"
 
 
 def _make_settings(
     db_url: str,
     *,
-    dev_email: str | None = "operator-a@example.com",
-    enabled: bool = True,
     cors_origins: list[str] | None = None,
+    ws_revalidation_interval_seconds: float = 30.0,
 ) -> Settings:
     return Settings(
         _env_file=None,
         app_env="test",
         database_url=db_url,
-        api_key_pepper="ws-integration-test-pepper-at-least-32-chars",
-        enable_dev_operator_context=enabled,
-        dev_operator_email=dev_email,
+        api_key_pepper=_TEST_PEPPER,
+        jwt_secret_key=_TEST_JWT_SECRET,
         cors_allowed_origins=cors_origins if cors_origins is not None else [_ALLOWED_ORIGIN],
+        ws_revalidation_interval_seconds=ws_revalidation_interval_seconds,
     )
 
 
@@ -65,39 +68,101 @@ def _bind_app(db_engine, settings: Settings):
     return app
 
 
-def test_ws_rejects_disabled_dev_context(db_engine, migrated_database: str) -> None:
-    settings = _make_settings(migrated_database, enabled=False)
-    app = _bind_app(db_engine, settings)
-
-    with (
-        TestClient(app) as client,
-        pytest.raises(WebSocketDisconnect) as exc_info,
-        client.websocket_connect("/api/v1/ws/telemetry", headers={"Origin": _ALLOWED_ORIGIN}),
-    ):
-        pass
-
-    assert exc_info.value.code == 4401
+def _mint_cookie_and_csrf(user_id: uuid.UUID, settings: Settings) -> tuple[str, str]:
+    secret = settings.jwt_secret_key.get_secret_value()
+    token, _ = create_access_token(
+        subject=user_id,
+        secret_key=secret,
+        algorithm=settings.jwt_algorithm,
+        expires_delta=timedelta(minutes=30),
+    )
+    return token, derive_csrf_token(token, secret)
 
 
-def test_ws_rejects_invalid_origin(
+def test_ws_rejects_missing_expired_tampered_and_query_tokens(
     db_engine,
     migrated_database: str,
     operator_a: User,
 ) -> None:
-    settings = _make_settings(migrated_database, dev_email=operator_a.email)
+    settings = _make_settings(migrated_database)
     app = _bind_app(db_engine, settings)
+    valid_token, _ = _mint_cookie_and_csrf(operator_a.id, settings)
+    now = datetime.now(UTC)
+    expired_token = jwt.encode(
+        {
+            "sub": str(operator_a.id),
+            "iat": int((now - timedelta(minutes=10)).timestamp()),
+            "exp": int((now - timedelta(seconds=5)).timestamp()),
+        },
+        settings.jwt_secret_key.get_secret_value(),
+        algorithm="HS256",
+    )
+    tampered_token = valid_token[:-1] + ("A" if valid_token[-1] != "A" else "B")
 
-    with (
-        TestClient(app) as client,
-        pytest.raises(WebSocketDisconnect) as exc_info,
-        client.websocket_connect(
+    with TestClient(app) as client:
+        with (
+            pytest.raises(WebSocketDisconnect) as exc_missing,
+            client.websocket_connect("/api/v1/ws/telemetry", headers={"Origin": _ALLOWED_ORIGIN}),
+        ):
+            pass
+        assert exc_missing.value.code == 4401
+
+        with (
+            pytest.raises(WebSocketDisconnect) as exc_query,
+            client.websocket_connect(
+                f"/api/v1/ws/telemetry?token={valid_token}",
+                headers={"Origin": _ALLOWED_ORIGIN},
+            ),
+        ):
+            pass
+        assert exc_query.value.code == 4401
+
+        for bad_token in (expired_token, tampered_token):
+            with (
+                pytest.raises(WebSocketDisconnect) as exc_bad,
+                client.websocket_connect(
+                    "/api/v1/ws/telemetry",
+                    headers={
+                        "Origin": _ALLOWED_ORIGIN,
+                        "Cookie": f"{settings.auth_cookie_name}={bad_token}",
+                    },
+                ),
+            ):
+                pass
+            assert exc_bad.value.code == 4401
+
+
+def test_ws_rejects_invalid_empty_and_null_origin(
+    db_engine,
+    migrated_database: str,
+    operator_a: User,
+) -> None:
+    settings = _make_settings(migrated_database)
+    app = _bind_app(db_engine, settings)
+    token, _ = _mint_cookie_and_csrf(operator_a.id, settings)
+
+    with TestClient(app) as client:
+        for origin in ("https://evil.example.com", "null", ""):
+            with (
+                pytest.raises(WebSocketDisconnect) as exc_info,
+                client.websocket_connect(
+                    "/api/v1/ws/telemetry",
+                    headers={
+                        "Origin": origin,
+                        "Cookie": f"{settings.auth_cookie_name}={token}",
+                    },
+                ),
+            ):
+                pass
+            assert exc_info.value.code == 4403
+
+        # Non-browser client omitting Origin header completely is still permitted.
+        with client.websocket_connect(
             "/api/v1/ws/telemetry",
-            headers={"Origin": "https://evil.example.com"},
-        ),
-    ):
-        pass
-
-    assert exc_info.value.code == 4403
+            headers={"Cookie": f"{settings.auth_cookie_name}={token}"},
+        ) as ws:
+            ws.send_json({"type": "ping"})
+            assert ws.receive_json() == {"type": "pong"}
 
 
 async def test_ws_rejects_inactive_user_and_viewer_role(
@@ -124,50 +189,94 @@ async def test_ws_rejects_inactive_user_and_viewer_role(
     db_session.add_all([inactive, viewer])
     await db_session.commit()
 
-    inactive_app = _bind_app(db_engine, _make_settings(migrated_database, dev_email=inactive.email))
-    with (
-        TestClient(inactive_app) as client,
-        pytest.raises(WebSocketDisconnect) as exc_inactive,
-        client.websocket_connect("/api/v1/ws/telemetry", headers={"Origin": _ALLOWED_ORIGIN}),
-    ):
-        pass
-    assert exc_inactive.value.code == 4401
-
-    viewer_app = _bind_app(db_engine, _make_settings(migrated_database, dev_email=viewer.email))
-    with (
-        TestClient(viewer_app) as client,
-        pytest.raises(WebSocketDisconnect) as exc_viewer,
-        client.websocket_connect("/api/v1/ws/telemetry", headers={"Origin": _ALLOWED_ORIGIN}),
-    ):
-        pass
-    assert exc_viewer.value.code == 4403
-
-
-def test_ws_delivers_live_telemetry_ping_pong_and_cleans_up(
-    db_engine,
-    migrated_database: str,
-    operator_a: User,
-) -> None:
-    settings = _make_settings(migrated_database, dev_email=operator_a.email)
+    settings = _make_settings(migrated_database)
+    inactive_token, _ = _mint_cookie_and_csrf(inactive.id, settings)
+    viewer_token, _ = _mint_cookie_and_csrf(viewer.id, settings)
     app = _bind_app(db_engine, settings)
 
     with TestClient(app) as client:
-        drone_resp = client.post(
+        with (
+            pytest.raises(WebSocketDisconnect) as exc_inactive,
+            client.websocket_connect(
+                "/api/v1/ws/telemetry",
+                headers={
+                    "Origin": _ALLOWED_ORIGIN,
+                    "Cookie": f"{settings.auth_cookie_name}={inactive_token}",
+                },
+            ),
+        ):
+            pass
+        assert exc_inactive.value.code == 4401
+
+        with (
+            pytest.raises(WebSocketDisconnect) as exc_viewer,
+            client.websocket_connect(
+                "/api/v1/ws/telemetry",
+                headers={
+                    "Origin": _ALLOWED_ORIGIN,
+                    "Cookie": f"{settings.auth_cookie_name}={viewer_token}",
+                },
+            ),
+        ):
+            pass
+        assert exc_viewer.value.code == 4403
+
+
+def test_ws_delivers_live_telemetry_ping_pong_and_isolates_owners(
+    db_engine,
+    migrated_database: str,
+    operator_a: User,
+    operator_b: User,
+) -> None:
+    settings = _make_settings(migrated_database)
+    app = _bind_app(db_engine, settings)
+    token_a, csrf_a = _mint_cookie_and_csrf(operator_a.id, settings)
+    token_b, csrf_b = _mint_cookie_and_csrf(operator_b.id, settings)
+
+    with TestClient(app) as client:
+        drone_a = client.post(
             "/api/v1/drones",
             json={"name": "WS-Alpha-01", "serial_number": "SN-WS-A1", "model": "PX4-X500"},
+            headers={
+                "X-CSRF-Token": csrf_a,
+                "Cookie": f"{settings.auth_cookie_name}={token_a}",
+            },
         )
-        assert drone_resp.status_code == 201
-        drone = drone_resp.json()
+        assert drone_a.status_code == 201
+        drone_a_body = drone_a.json()
 
-        with client.websocket_connect(
-            "/api/v1/ws/telemetry",
-            headers={"Origin": _ALLOWED_ORIGIN},
-        ) as ws:
-            ws.send_json({"type": "ping"})
-            assert ws.receive_json() == {"type": "pong"}
+        drone_b = client.post(
+            "/api/v1/drones",
+            json={"name": "WS-Bravo-01", "serial_number": "SN-WS-B1", "model": "PX4-X500"},
+            headers={
+                "X-CSRF-Token": csrf_b,
+                "Cookie": f"{settings.auth_cookie_name}={token_b}",
+            },
+        )
+        assert drone_b.status_code == 201
+        drone_b_body = drone_b.json()
 
-            ingest_resp = client.post(
-                f"/api/v1/drones/{drone['id']}/telemetry",
+        with (
+            client.websocket_connect(
+                "/api/v1/ws/telemetry",
+                headers={
+                    "Origin": _ALLOWED_ORIGIN,
+                    "Cookie": f"{settings.auth_cookie_name}={token_a}",
+                },
+            ) as ws_a,
+            client.websocket_connect(
+                "/api/v1/ws/telemetry",
+                headers={
+                    "Origin": _ALLOWED_ORIGIN,
+                    "Cookie": f"{settings.auth_cookie_name}={token_b}",
+                },
+            ) as ws_b,
+        ):
+            ws_a.send_json({"type": "ping"})
+            assert ws_a.receive_json() == {"type": "pong"}
+
+            ingest_a = client.post(
+                f"/api/v1/drones/{drone_a_body['id']}/telemetry",
                 json={
                     "recorded_at": datetime.now(UTC).isoformat(),
                     "latitude": 12.9716,
@@ -184,18 +293,35 @@ def test_ws_delivers_live_telemetry_ping_pong_and_cleans_up(
                     "gps_fix_type": "RTK_FIXED",
                     "signal_strength_dbm": -56,
                 },
-                headers={"X-Drone-API-Key": drone["api_key"]},
+                headers={"X-Drone-API-Key": drone_a_body["api_key"]},
             )
-            assert ingest_resp.status_code == 201
-            persisted = ingest_resp.json()
+            assert ingest_a.status_code == 201
+            persisted_a = ingest_a.json()
 
-            event = ws.receive_json()
-            assert event["type"] == "telemetry.updated"
-            assert event["drone_id"] == drone["id"]
-            assert event["last_seen_at"] == persisted["received_at"]
-            assert event["telemetry"] == persisted
+            event_a = ws_a.receive_json()
+            assert event_a["type"] == "telemetry.updated"
+            assert event_a["drone_id"] == drone_a_body["id"]
+            assert event_a["last_seen_at"] == persisted_a["received_at"]
+            assert event_a["telemetry"] == persisted_a
 
-        # Verify broadcaster removes the socket after disconnect.
+            # Ingest for operator_b and confirm ws_b receives ONLY operator_b's event
+            # (never operator_a's earlier message).
+            ingest_b = client.post(
+                f"/api/v1/drones/{drone_b_body['id']}/telemetry",
+                json={
+                    "recorded_at": datetime.now(UTC).isoformat(),
+                    "latitude": 12.9816,
+                    "longitude": 77.6046,
+                    "altitude_m": 55.0,
+                    "battery_pct": 85.0,
+                },
+                headers={"X-Drone-API-Key": drone_b_body["api_key"]},
+            )
+            assert ingest_b.status_code == 201
+            event_b = ws_b.receive_json()
+            assert event_b["drone_id"] == drone_b_body["id"]
+
+        # Verify broadcaster removes both sockets after disconnect.
         remaining = asyncio.run(app.state.broadcaster.connection_count())
         assert remaining == 0
 
@@ -282,7 +408,6 @@ async def test_telemetry_service_does_not_broadcast_on_failed_commit(
     spy = _SpyBroadcaster()
     service = TelemetryService(db_session, broadcaster=spy)
 
-    # Confirm failing commit never triggers broadcast.
     original_commit = db_session.commit
 
     async def failing_commit() -> None:
@@ -315,7 +440,7 @@ async def test_telemetry_service_does_not_broadcast_on_failed_commit(
     assert persisted == []
 
 
-def test_cors_preflight_allows_configured_origin_and_blocks_unknown(
+def test_cors_preflight_allows_configured_origin_csrf_header_and_blocks_unknown(
     db_engine,
     migrated_database: str,
 ) -> None:
@@ -327,11 +452,13 @@ def test_cors_preflight_allows_configured_origin_and_blocks_unknown(
             "/api/v1/drones",
             headers={
                 "Origin": _ALLOWED_ORIGIN,
-                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "Content-Type,X-CSRF-Token",
             },
         )
         assert allowed.status_code == 200
         assert allowed.headers.get("access-control-allow-origin") == _ALLOWED_ORIGIN
+        assert "x-csrf-token" in allowed.headers.get("access-control-allow-headers", "").lower()
 
         blocked = client.options(
             "/api/v1/drones",
@@ -341,3 +468,125 @@ def test_cors_preflight_allows_configured_origin_and_blocks_unknown(
             },
         )
         assert "access-control-allow-origin" not in blocked.headers
+
+
+def test_ws_closes_when_jwt_expires_while_connected(
+    db_engine,
+    migrated_database: str,
+    operator_a: User,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _make_settings(migrated_database, ws_revalidation_interval_seconds=0.05)
+    app = _bind_app(db_engine, settings)
+    token, _ = _mint_cookie_and_csrf(operator_a.id, settings)
+    fake_now = datetime.now(UTC)
+    monkeypatch.setattr(ws_module, "_utc_now", lambda: fake_now)
+
+    with TestClient(app) as client:
+        with client.websocket_connect(
+            "/api/v1/ws/telemetry",
+            headers={
+                "Origin": _ALLOWED_ORIGIN,
+                "Cookie": f"{settings.auth_cookie_name}={token}",
+            },
+        ) as ws:
+            ws.send_json({"type": "ping"})
+            assert ws.receive_json() == {"type": "pong"}
+
+            # Advance server clock past the 30-minute JWT expiry deterministically.
+            fake_now = fake_now + timedelta(minutes=31)
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                ws.receive_text()
+            assert exc_info.value.code == 4401
+
+        assert asyncio.run(app.state.broadcaster.connection_count()) == 0
+
+
+def test_ws_closes_on_deactivation_and_role_downgrade_while_valid_stays_open(
+    db_engine,
+    migrated_database: str,
+    operator_a: User,
+) -> None:
+    settings = _make_settings(migrated_database, ws_revalidation_interval_seconds=0.05)
+    app = _bind_app(db_engine, settings)
+    token, csrf_token = _mint_cookie_and_csrf(operator_a.id, settings)
+    session_factory = async_sessionmaker(
+        bind=db_engine,
+        class_=AsyncSession,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+
+    async def _set_user_state(*, is_active: bool, role: str) -> None:
+        async with session_factory() as s:
+            user = await s.get(User, operator_a.id)
+            assert user is not None
+            user.is_active = is_active
+            user.role = role
+            await s.commit()
+
+    with TestClient(app) as client:
+        drone_resp = client.post(
+            "/api/v1/drones",
+            json={"name": "Reval-01", "serial_number": "SN-REVAL-01"},
+            headers={
+                "X-CSRF-Token": csrf_token,
+                "Cookie": f"{settings.auth_cookie_name}={token}",
+            },
+        )
+        assert drone_resp.status_code == 201
+        drone = drone_resp.json()
+
+        # 1. Valid operator stays connected across multiple revalidation intervals.
+        with client.websocket_connect(
+            "/api/v1/ws/telemetry",
+            headers={
+                "Origin": _ALLOWED_ORIGIN,
+                "Cookie": f"{settings.auth_cookie_name}={token}",
+            },
+        ) as ws:
+            import time
+
+            time.sleep(0.18)
+            ws.send_json({"type": "ping"})
+            assert ws.receive_json() == {"type": "pong"}
+
+            ingest = client.post(
+                f"/api/v1/drones/{drone['id']}/telemetry",
+                json={
+                    "recorded_at": datetime.now(UTC).isoformat(),
+                    "latitude": 12.97,
+                    "longitude": 77.59,
+                    "altitude_m": 40.0,
+                    "battery_pct": 82.0,
+                },
+                headers={"X-Drone-API-Key": drone["api_key"]},
+            )
+            assert ingest.status_code == 201
+            assert ws.receive_json()["drone_id"] == drone["id"]
+
+            # 2. Downgrading role to viewer closes the open socket with 4403.
+            asyncio.run(_set_user_state(is_active=True, role=UserRole.VIEWER.value))
+            with pytest.raises(WebSocketDisconnect) as exc_role:
+                ws.receive_text()
+            assert exc_role.value.code == 4403
+
+        assert asyncio.run(app.state.broadcaster.connection_count()) == 0
+
+        # 3. Deactivating an active operator closes the open socket with 4401.
+        asyncio.run(_set_user_state(is_active=True, role=UserRole.OPERATOR.value))
+        with client.websocket_connect(
+            "/api/v1/ws/telemetry",
+            headers={
+                "Origin": _ALLOWED_ORIGIN,
+                "Cookie": f"{settings.auth_cookie_name}={token}",
+            },
+        ) as ws:
+            ws.send_json({"type": "ping"})
+            assert ws.receive_json() == {"type": "pong"}
+            asyncio.run(_set_user_state(is_active=False, role=UserRole.OPERATOR.value))
+            with pytest.raises(WebSocketDisconnect) as exc_inactive:
+                ws.receive_text()
+            assert exc_inactive.value.code == 4401
+
+        assert asyncio.run(app.state.broadcaster.connection_count()) == 0

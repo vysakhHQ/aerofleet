@@ -24,9 +24,9 @@ async def seed_dev_operator() -> None:
             f"Refusing to seed development operator when APP_ENV={settings.app_env!r}."
         )
 
-    email = settings.dev_seed_operator_email or settings.dev_operator_email
+    email = settings.dev_seed_operator_email
     if not email:
-        raise RuntimeError("DEV_SEED_OPERATOR_EMAIL (or DEV_OPERATOR_EMAIL) must be set.")
+        raise RuntimeError("DEV_SEED_OPERATOR_EMAIL must be set.")
 
     password_secret = settings.dev_seed_operator_password
     if password_secret is None or not password_secret.get_secret_value():
