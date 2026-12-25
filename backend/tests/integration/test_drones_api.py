@@ -175,24 +175,24 @@ async def test_rotate_and_revoke_key_lifecycle(
     ).status_code == 401
 
 
-async def test_operator_endpoints_reject_when_dev_context_disabled(
+async def test_operator_endpoints_reject_unauthenticated_requests(
     db_session: AsyncSession,
     migrated_database: str,
 ) -> None:
-    disabled_settings = Settings(
+    settings = Settings(
         _env_file=None,
         app_env="test",
         database_url=migrated_database,
-        api_key_pepper="disabled-context-pepper-value-32-plus-chars",
-        enable_dev_operator_context=False,
+        api_key_pepper="unauth-test-pepper-value-32-plus-chars-123",
+        jwt_secret_key="unauth-test-jwt-secret-value-32-plus-chars",
     )
-    app = create_app(disabled_settings)
+    app = create_app(settings)
 
     async def override_db():
         yield db_session
 
     app.dependency_overrides[get_db_session] = override_db
-    app.dependency_overrides[get_settings] = lambda: disabled_settings
+    app.dependency_overrides[get_settings] = lambda: settings
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:

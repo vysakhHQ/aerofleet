@@ -4,7 +4,7 @@ Production-oriented drone fleet telemetry platform.
 
 ## Current Status
 
-**Milestone 3: Live Dashboard** (branch: `feat/milestone-3-dashboard`; built on Milestone 2 merge `6fb8ddc`).
+**Milestone 4, Part 1: Backend Authentication & WebSocket Auth** (branch: `feat/milestone-4-auth-alerts`; built on Milestone 3 merge `c8220ac`).
 
 Implemented in Milestone 1:
 - FastAPI REST API (`/api/v1`) with standardized JSON error envelope and `X-Request-ID` correlation headers
@@ -12,10 +12,9 @@ Implemented in Milestone 1:
 - Asynchronous SQLAlchemy 2.x + `asyncpg` PostgreSQL layer
 - Alembic migrations (`0001_initial_schema.py`) covering `users`, `drones`, `telemetry`, and `alerts`
 - Drone API-key generation (CSPRNG) and HMAC-SHA256 hashing with server-side `API_KEY_PEPPER`
-- Argon2id password hashing helper (used by the development seed script; JWT login belongs to Milestone 4)
+- Argon2id password hashing helper (`argon2-cffi`)
 - Strictly authenticated telemetry ingestion (`X-Drone-API-Key`) with separate `recorded_at` and server-side `received_at` timestamps
 - Flight telemetry fields prepared for future PX4 SITL / MAVLink integration
-- Guarded development-only operator context (disabled by default; blocked in `staging`/`production`; never bypasses telemetry auth)
 - Unit tests and real PostgreSQL integration tests (including Alembic upgrade/downgrade round-trip)
 
 Implemented in Milestone 2:
@@ -33,7 +32,15 @@ Implemented in Milestone 3:
 - REST snapshot + live WebSocket updates with deduplication, out-of-order protection, bounded chart history, staleness clock, bounded reconnect backoff, and alerts acknowledgement
 - Backend WebSocket/CORS integration tests and frontend Vitest unit/component tests
 
-Not yet implemented (scheduled for future milestones): JWT authentication & login UI, PX4/MAVLink ingestion, CI/CD, and Terraform/AWS infrastructure.
+Implemented in Milestone 4, Part 1:
+- JWT access-token authentication stored strictly in `HttpOnly` cookies (`SameSite=Lax` by default; `Secure` enforced in `staging`/`production` and whenever `SameSite=None`)
+- `POST /api/v1/auth/register` (assigns `operator` role; rejects role overrides), `POST /api/v1/auth/login`, `GET /api/v1/auth/me`, and `POST /api/v1/auth/logout`
+- Strict `Origin`/`Referer` validation for state-changing browser requests plus HMAC-SHA256 CSRF token bound to the active session JWT (`X-CSRF-Token` header + readable CSRF cookie + JSON response for cross-site deployments)
+- Shared REST and WebSocket JWT cookie authentication enforcing signature, `HS256` algorithm, `sub`/`iat`/`exp` claims, active account status, role restrictions (`operator`/`admin` for fleet routes), and owner isolation
+- Development operator context removed as an API authentication fallback (invalid/expired JWTs never fall back)
+- `X-Drone-API-Key` telemetry ingestion authentication preserved unchanged
+
+Not yet implemented (scheduled for Milestone 4 Part 2+ and future milestones): automatic alert generation & offline detector, frontend login/register UI, PX4/MAVLink ingestion, CI/CD, and Terraform/AWS infrastructure.
 
 ## Architecture Overview
 
@@ -87,7 +94,7 @@ aerofleet/
 - **Timestamps:** All timestamps are timezone-aware `TIMESTAMPTZ` (UTC). `recorded_at` (device clock) and `received_at` (PostgreSQL `now()`) are stored separately.
 - **Drone API Keys:** Format `af_<12-hex-prefix>_<urlsafe-32-bytes>`. Only `api_key_prefix` (for indexed lookup) and the HMAC-SHA256 digest (`API_KEY_PEPPER`) are stored. Plaintext keys are returned once on creation or rotation and redacted from logs.
 - **User Passwords:** Hashed with Argon2id via `argon2-cffi`.
-- **Development Operator Context:** Controlled by `ENABLE_DEV_OPERATOR_CONTEXT` (default `false`). Startup fails if enabled in `staging` or `production`. Only active users with role `operator` or `admin` (`UserRole`) are authorized; `viewer` accounts are rejected with HTTP `403`, and missing or inactive accounts are rejected with HTTP `401`. Telemetry ingestion always requires a valid, unrevoked `X-Drone-API-Key`.
+- **User Sessions & CSRF:** JWT access tokens (`sub`, `iat`, `exp`, `HS256`) are minted with `JWT_SECRET_KEY` (must be ≥32 chars and distinct from `API_KEY_PEPPER`) and stored exclusively in an `HttpOnly` cookie scoped to `/api/v1` (`SameSite=Lax` by default; `Secure` forced `true` in `staging`/`production` and when `SameSite=None`). JWTs are never returned in JSON bodies or accepted via URL query strings. State-changing endpoints validate `Origin`/`Referer` strictly against same-origin and `CORS_ALLOWED_ORIGINS`, and cookie-authenticated mutations also require an HMAC-SHA256 `X-CSRF-Token` derived from the active session JWT (returned in auth responses and mirrored in `aerofleet_csrf_token` for same-origin clients). Only active `operator` and `admin` roles may access fleet mutation/read routes (`403` for `viewer`, `401` for missing/invalid/expired tokens or inactive accounts). There is no development-operator fallback. Telemetry ingestion always requires a valid, unrevoked `X-Drone-API-Key`.
 
 ## Local Development Setup
 
@@ -165,22 +172,26 @@ Interactive OpenAPI documentation is available at `http://127.0.0.1:8000/docs`.
 |---|---|---|---|
 | `GET` | `/health` | None | Liveness probe |
 | `GET` | `/health/ready` | None | Readiness probe (`SELECT 1`) |
-| `POST` | `/drones` | Operator* | Register drone; returns one-time `api_key` |
+| `POST` | `/auth/register` | Origin check | Register operator account (`role=operator`); sets `HttpOnly` JWT + CSRF cookies (`201`) |
+| `POST` | `/auth/login` | Origin check | Authenticate active user via Argon2id; sets `HttpOnly` JWT + CSRF cookies |
+| `GET` | `/auth/me` | JWT Cookie | Return authenticated user profile, `csrf_token`, and `expires_at` (all active roles) |
+| `POST` | `/auth/logout` | Origin check (+ CSRF if session valid) | Clear session and CSRF cookies (`204 No Content`) |
+| `POST` | `/drones` | Operator* + CSRF | Register drone; returns one-time `api_key` |
 | `GET` | `/drones` | Operator* | List operator's drones (paginated) |
 | `GET` | `/drones/{drone_id}` | Operator* | Get owned drone metadata |
-| `PATCH` | `/drones/{drone_id}` | Operator* | Update owned drone metadata or status |
-| `DELETE` | `/drones/{drone_id}` | Operator* | Delete owned drone (`204 No Content`; cascades telemetry and alerts) |
-| `POST` | `/drones/{drone_id}/rotate-key` | Operator* | Rotate API key; returns new one-time `api_key` |
-| `POST` | `/drones/{drone_id}/revoke-key` | Operator* | Revoke API key immediately |
+| `PATCH` | `/drones/{drone_id}` | Operator* + CSRF | Update owned drone metadata or status |
+| `DELETE` | `/drones/{drone_id}` | Operator* + CSRF | Delete owned drone (`204 No Content`; cascades telemetry and alerts) |
+| `POST` | `/drones/{drone_id}/rotate-key` | Operator* + CSRF | Rotate API key; returns new one-time `api_key` |
+| `POST` | `/drones/{drone_id}/revoke-key` | Operator* + CSRF | Revoke API key immediately |
 | `POST` | `/drones/{drone_id}/telemetry` | `X-Drone-API-Key` | Ingest validated telemetry sample |
 | `GET` | `/drones/{drone_id}/telemetry` | Operator* | Query telemetry history (time range, pagination) |
 | `GET` | `/drones/{drone_id}/telemetry/latest` | Operator* | Get newest telemetry sample |
 | `GET` | `/alerts` | Operator* | List alerts across operator's drones (optional `drone_id`, `severity`, `acknowledged`, pagination) |
-| `PATCH` | `/alerts/{alert_id}/acknowledge` | Operator* | Acknowledge owned alert idempotently (preserves initial `acknowledged_by` / `acknowledged_at`) |
+| `PATCH` | `/alerts/{alert_id}/acknowledge` | Operator* + CSRF | Acknowledge owned alert idempotently (preserves initial `acknowledged_by` / `acknowledged_at`) |
 | `GET` | `/drones/{drone_id}/alerts` | Operator* | List alerts for a specific owned drone (retained convenience route; optional `severity`, `acknowledged`, pagination) |
-| `WS` | `/ws/telemetry` | Operator* + `Origin` | Stream committed `telemetry.updated` events strictly for the authorized operator's drones (supports `{"type":"ping"}` → `{"type":"pong"}`) |
+| `WS` | `/ws/telemetry` | Operator* (cookie) + `Origin` | Stream committed `telemetry.updated` events strictly for the authorized operator's drones (supports `{"type":"ping"}` → `{"type":"pong"}`) |
 
-\* Operator routes use the guarded dev operator context in Milestone 1 (disabled by default; replaced by JWT authentication in Milestone 4). Only active `operator` and `admin` roles are permitted (`403` for `viewer`, `401` for missing/inactive accounts). Cross-owner resource access returns `404` for single-resource routes (`drones/{drone_id}`, `alerts/{alert_id}/acknowledge`, and nested routes); filtering `GET /alerts` by another operator's `drone_id` returns an empty paginated result (`200 OK`, `total: 0`) without leaking existence.
+\* Operator routes require a valid `HttpOnly` JWT session cookie for an active `operator` or `admin` account (`403` for `viewer`, `401` for missing/invalid/expired tokens or inactive accounts). Unsafe HTTP methods (`POST`, `PATCH`, `DELETE`) also enforce strict `Origin`/`Referer` checks and the HMAC-bound `X-CSRF-Token` header. Cross-owner resource access returns `404` for single-resource routes (`drones/{drone_id}`, `alerts/{alert_id}/acknowledge`, and nested routes); filtering `GET /alerts` by another operator's `drone_id` returns an empty paginated result (`200 OK`, `total: 0`) without leaking existence.
 
 **Repeated alert acknowledgement:** `PATCH /api/v1/alerts/{alert_id}/acknowledge` is idempotent (`200 OK`). If the alert is already acknowledged, the existing alert is returned unchanged so the original `acknowledged_by` and `acknowledged_at` (UTC) audit trail is preserved (protected by row-level `FOR UPDATE` locking).
 
@@ -199,17 +210,27 @@ Set `TEST_DATABASE_URL` in your environment (pointing to `aerofleet_test`) befor
 
 The simulator is a standalone Python `asyncio` package under `simulator/` that posts validated telemetry for **exactly five** independently provisioned drones to `POST /api/v1/drones/{drone_id}/telemetry` using each drone's `X-Drone-API-Key` header.
 
-### 1. Provision Five Drones (Milestone 1 Dev Operator Context)
+### 1. Provision Five Drones (JWT Cookie Session)
 
-With PostgreSQL running, migrations applied (`alembic upgrade head`), and the backend running with `APP_ENV=development`, `ENABLE_DEV_OPERATOR_CONTEXT=true`, and `DEV_OPERATOR_EMAIL` pointing to the seeded operator (`python backend/scripts/seed_dev.py`), provision five drones from PowerShell and write their IDs and one-time API keys **directly** to `simulator/.env` (or save them in your password manager) **without printing plaintext API keys to the terminal**:
+With PostgreSQL running, migrations applied (`alembic upgrade head`), and the backend running with `APP_ENV=development` and a configured `JWT_SECRET_KEY`, sign in as an operator (created via `POST /api/v1/auth/register` or `python backend/scripts/seed_dev.py`) using a PowerShell `WebSession` (which stores the `HttpOnly` cookie in memory) and write the five drone IDs and one-time API keys **directly** to `simulator/.env` **without printing plaintext API keys to the terminal**:
 
 ```powershell
 # Ensure simulator/.env does not already hold secrets you want to keep.
 Copy-Item simulator\.env.example simulator\.env
 
 $baseUrl = "http://127.0.0.1:8000/api/v1"
-$envLines = Get-Content simulator\.env
+$session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+$email = Read-Host "Operator email"
+$password = Read-Host "Operator password" -AsSecureString
+$plainPassword = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
+    [Runtime.InteropServices.Marshal]::SecureStringToBSTR($password)
+)
+$loginBody = @{ email = $email; password = $plainPassword } | ConvertTo-Json
+$auth = Invoke-RestMethod -Method Post -Uri "$baseUrl/auth/login" -ContentType "application/json" -Body $loginBody -WebSession $session
+$plainPassword = $null
+$headers = @{ "X-CSRF-Token" = $auth.csrf_token }
 
+$envLines = Get-Content simulator\.env
 for ($i = 1; $i -le 5; $i++) {
     $body = @{
         name          = "Atlas-0$i"
@@ -217,7 +238,7 @@ for ($i = 1; $i -le 5; $i++) {
         model         = "PX4-X500"
     } | ConvertTo-Json
 
-    $created = Invoke-RestMethod -Method Post -Uri "$baseUrl/drones" -ContentType "application/json" -Body $body
+    $created = Invoke-RestMethod -Method Post -Uri "$baseUrl/drones" -ContentType "application/json" -Headers $headers -Body $body -WebSession $session
     $envLines = $envLines -replace "^SIM_DRONE_${i}_ID=.*$", "SIM_DRONE_${i}_ID=$($created.id)"
     $envLines = $envLines -replace "^SIM_DRONE_${i}_API_KEY=.*$", "SIM_DRONE_${i}_API_KEY=$($created.api_key)"
     Write-Output "Provisioned Atlas-0$i (drone_id=$($created.id), prefix=$($created.api_key_prefix))"
@@ -268,12 +289,11 @@ Ensure the backend `.env` (or process env) includes:
 
 ```dotenv
 APP_ENV=development
-ENABLE_DEV_OPERATOR_CONTEXT=true
-DEV_OPERATOR_EMAIL=operator@example.com
+JWT_SECRET_KEY=<generate-32-plus-random-chars-distinct-from-pepper>
 CORS_ALLOWED_ORIGINS=http://127.0.0.1:5173,http://localhost:5173
 ```
 
-Never enable `ENABLE_DEV_OPERATOR_CONTEXT` in `staging` or `production` (startup fails fast), and never put drone API keys or backend secrets in `frontend/.env` (`VITE_*` variables are bundled into browser code).
+Note: Frontend login/register UI integration is scheduled for Milestone 4, Part 2; until then, unauthenticated browser sessions receive `401` from the backend API and WebSocket. Never put drone API keys or backend secrets in `frontend/.env` (`VITE_*` variables are bundled into browser code).
 
 ### 2. Install and Run the Frontend
 

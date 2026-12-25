@@ -3,6 +3,7 @@
 import os
 import uuid
 from collections.abc import AsyncIterator
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -15,12 +16,13 @@ from sqlalchemy.pool import NullPool
 
 from app.api.deps import get_db_session
 from app.core.config import Settings, get_settings
-from app.core.security import hash_password
+from app.core.security import create_access_token, derive_csrf_token, hash_password
 from app.main import create_app
 from app.models.user import User, UserRole
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 TEST_PEPPER = "test-only-pepper-value-minimum-32-chars-123456"
+TEST_JWT_SECRET = "test-only-jwt-secret-minimum-32-chars-abcdef"
 
 # Ensure unit tests can import app modules cleanly even without a local .env file.
 os.environ.setdefault("APP_ENV", "test")
@@ -29,6 +31,7 @@ os.environ.setdefault(
     "postgresql+asyncpg://aerofleet:placeholder@localhost:5432/aerofleet_test",
 )
 os.environ.setdefault("API_KEY_PEPPER", TEST_PEPPER)
+os.environ.setdefault("JWT_SECRET_KEY", TEST_JWT_SECRET)
 
 
 def get_test_database_url() -> str | None:
@@ -90,12 +93,12 @@ async def db_session(db_engine) -> AsyncIterator[AsyncSession]:
 @pytest.fixture
 def test_settings(migrated_database: str) -> Settings:
     return Settings(
+        _env_file=None,
         app_env="test",
         database_url=migrated_database,
         test_database_url=migrated_database,
         api_key_pepper=TEST_PEPPER,
-        enable_dev_operator_context=True,
-        dev_operator_email="operator-a@example.com",
+        jwt_secret_key=TEST_JWT_SECRET,
     )
 
 
@@ -131,9 +134,26 @@ async def operator_b(db_session: AsyncSession) -> User:
     return user
 
 
+def mint_session_credentials(user_id: uuid.UUID, settings: Settings) -> tuple[str, str]:
+    """Mint a real signed JWT and HMAC-bound CSRF token for integration test clients."""
+    secret = settings.jwt_secret_key.get_secret_value()
+    token, _ = create_access_token(
+        subject=user_id,
+        secret_key=secret,
+        algorithm=settings.jwt_algorithm,
+        expires_delta=timedelta(minutes=settings.jwt_access_token_expire_minutes),
+    )
+    csrf_token = derive_csrf_token(token, secret)
+    return token, csrf_token
+
+
 @pytest.fixture
-async def api_client(db_engine, test_settings: Settings) -> AsyncIterator[AsyncClient]:
-    """Async HTTPX client bound to the FastAPI app and isolated PostgreSQL test DB."""
+async def api_client(
+    db_engine,
+    test_settings: Settings,
+    operator_a: User,
+) -> AsyncIterator[AsyncClient]:
+    """Async HTTPX client authenticated as operator_a via HttpOnly JWT cookie and CSRF header."""
     app = create_app(test_settings)
     session_factory = async_sessionmaker(
         bind=db_engine,
@@ -153,6 +173,13 @@ async def api_client(db_engine, test_settings: Settings) -> AsyncIterator[AsyncC
     app.dependency_overrides[get_db_session] = override_db
     app.dependency_overrides[get_settings] = lambda: test_settings
 
+    token, csrf_token = mint_session_credentials(operator_a.id, test_settings)
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        client.cookies.set(
+            test_settings.auth_cookie_name,
+            token,
+            path=test_settings.auth_cookie_path,
+        )
+        client.headers["X-CSRF-Token"] = csrf_token
         yield client

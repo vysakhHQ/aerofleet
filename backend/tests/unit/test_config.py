@@ -1,4 +1,4 @@
-"""Unit tests for environment configuration and production safety guards."""
+"""Unit tests for environment configuration, JWT settings, and production safety guards."""
 
 import pytest
 from pydantic import ValidationError
@@ -7,28 +7,34 @@ from app.core.config import Settings
 
 VALID_DB = "postgresql+asyncpg://user:pass@localhost:5432/aerofleet"
 VALID_PEPPER = "a-very-strong-random-pepper-value-with-32-plus-chars"
+VALID_JWT_SECRET = "a-different-strong-jwt-secret-with-32-plus-chars"
 
 
-def test_valid_development_settings() -> None:
+def test_valid_development_settings_defaults() -> None:
     cfg = Settings(
         _env_file=None,
         app_env="development",
         database_url=VALID_DB,
         api_key_pepper=VALID_PEPPER,
-        enable_dev_operator_context=True,
-        dev_operator_email="  Dev.Operator@Example.COM  ",
+        jwt_secret_key=VALID_JWT_SECRET,
     )
-    assert cfg.dev_operator_email == "dev.operator@example.com"
-    assert cfg.enable_dev_operator_context is True
+    assert cfg.jwt_algorithm == "HS256"
+    assert cfg.jwt_access_token_expire_minutes == 60
+    assert cfg.auth_cookie_samesite == "lax"
+    assert cfg.effective_auth_cookie_secure is False
+    assert cfg.auth_cookie_path == "/api/v1"
 
 
-def test_dev_operator_context_disabled_by_default() -> None:
-    cfg = Settings(
-        _env_file=None,
-        database_url=VALID_DB,
-        api_key_pepper=VALID_PEPPER,
-    )
-    assert cfg.enable_dev_operator_context is False
+def test_staging_and_production_default_to_secure_cookies() -> None:
+    for env in ("staging", "production"):
+        cfg = Settings(
+            _env_file=None,
+            app_env=env,
+            database_url=VALID_DB,
+            api_key_pepper=VALID_PEPPER,
+            jwt_secret_key=VALID_JWT_SECRET,
+        )
+        assert cfg.effective_auth_cookie_secure is True
 
 
 def test_rejects_non_asyncpg_database_url() -> None:
@@ -37,40 +43,128 @@ def test_rejects_non_asyncpg_database_url() -> None:
             _env_file=None,
             database_url="sqlite:///./test.db",
             api_key_pepper=VALID_PEPPER,
+            jwt_secret_key=VALID_JWT_SECRET,
         )
 
 
-def test_rejects_short_api_key_pepper() -> None:
-    with pytest.raises(ValidationError, match="at least 32"):
+def test_rejects_short_secrets_and_key_reuse() -> None:
+    with pytest.raises(ValidationError, match="API_KEY_PEPPER"):
         Settings(
             _env_file=None,
             database_url=VALID_DB,
             api_key_pepper="too-short",
+            jwt_secret_key=VALID_JWT_SECRET,
         )
 
-
-def test_production_blocks_dev_operator_context() -> None:
-    with pytest.raises(ValidationError, match="ENABLE_DEV_OPERATOR_CONTEXT"):
+    with pytest.raises(ValidationError, match="JWT_SECRET_KEY"):
         Settings(
             _env_file=None,
-            app_env="production",
             database_url=VALID_DB,
             api_key_pepper=VALID_PEPPER,
-            enable_dev_operator_context=True,
-            dev_operator_email="dev@example.com",
+            jwt_secret_key="too-short",
         )
 
-
-def test_staging_blocks_dev_operator_context() -> None:
-    with pytest.raises(ValidationError, match="ENABLE_DEV_OPERATOR_CONTEXT"):
+    with pytest.raises(ValidationError, match="distinct"):
         Settings(
             _env_file=None,
-            app_env="staging",
             database_url=VALID_DB,
             api_key_pepper=VALID_PEPPER,
-            enable_dev_operator_context=True,
-            dev_operator_email="dev@example.com",
+            jwt_secret_key=VALID_PEPPER,
         )
+
+    for bad_secret in (" " * 40, "  short-padded-with-spaces  " + " " * 16):
+        with pytest.raises(ValidationError, match="non-whitespace"):
+            Settings(
+                _env_file=None,
+                database_url=VALID_DB,
+                api_key_pepper=bad_secret,
+                jwt_secret_key=VALID_JWT_SECRET,
+            )
+        with pytest.raises(ValidationError, match="non-whitespace"):
+            Settings(
+                _env_file=None,
+                database_url=VALID_DB,
+                api_key_pepper=VALID_PEPPER,
+                jwt_secret_key=bad_secret,
+            )
+
+
+def test_rejects_duplicate_cookie_names_and_bad_ws_interval() -> None:
+    with pytest.raises(ValidationError, match="distinct"):
+        Settings(
+            _env_file=None,
+            database_url=VALID_DB,
+            api_key_pepper=VALID_PEPPER,
+            jwt_secret_key=VALID_JWT_SECRET,
+            auth_cookie_name="shared_cookie",
+            csrf_cookie_name="shared_cookie",
+        )
+
+    for bad_interval in (0, -5, 301):
+        with pytest.raises(ValidationError):
+            Settings(
+                _env_file=None,
+                database_url=VALID_DB,
+                api_key_pepper=VALID_PEPPER,
+                jwt_secret_key=VALID_JWT_SECRET,
+                ws_revalidation_interval_seconds=bad_interval,
+            )
+
+
+def test_rejects_invalid_jwt_algorithm_and_expiry_bounds() -> None:
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            database_url=VALID_DB,
+            api_key_pepper=VALID_PEPPER,
+            jwt_secret_key=VALID_JWT_SECRET,
+            jwt_algorithm="none",
+        )
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            database_url=VALID_DB,
+            api_key_pepper=VALID_PEPPER,
+            jwt_secret_key=VALID_JWT_SECRET,
+            jwt_access_token_expire_minutes=0,
+        )
+
+
+def test_production_and_staging_block_insecure_cookies() -> None:
+    for env in ("staging", "production"):
+        with pytest.raises(ValidationError, match="AUTH_COOKIE_SECURE"):
+            Settings(
+                _env_file=None,
+                app_env=env,
+                database_url=VALID_DB,
+                api_key_pepper=VALID_PEPPER,
+                jwt_secret_key=VALID_JWT_SECRET,
+                auth_cookie_secure=False,
+            )
+
+
+def test_samesite_none_requires_secure_cookie() -> None:
+    with pytest.raises(ValidationError, match="AUTH_COOKIE_SECURE"):
+        Settings(
+            _env_file=None,
+            app_env="development",
+            database_url=VALID_DB,
+            api_key_pepper=VALID_PEPPER,
+            jwt_secret_key=VALID_JWT_SECRET,
+            auth_cookie_samesite="none",
+        )
+
+    cfg = Settings(
+        _env_file=None,
+        app_env="development",
+        database_url=VALID_DB,
+        api_key_pepper=VALID_PEPPER,
+        jwt_secret_key=VALID_JWT_SECRET,
+        auth_cookie_samesite="none",
+        auth_cookie_secure=True,
+    )
+    assert cfg.effective_auth_cookie_secure is True
 
 
 def test_production_blocks_debug_mode() -> None:
@@ -81,6 +175,7 @@ def test_production_blocks_debug_mode() -> None:
             debug=True,
             database_url=VALID_DB,
             api_key_pepper=VALID_PEPPER,
+            jwt_secret_key=VALID_JWT_SECRET,
         )
 
 
@@ -91,6 +186,16 @@ def test_production_blocks_placeholder_secrets() -> None:
             app_env="production",
             database_url=VALID_DB,
             api_key_pepper="CHANGE_ME_GENERATE_AT_LEAST_32_RANDOM_CHARS",
+            jwt_secret_key=VALID_JWT_SECRET,
+        )
+
+    with pytest.raises(ValidationError, match="placeholder"):
+        Settings(
+            _env_file=None,
+            app_env="production",
+            database_url=VALID_DB,
+            api_key_pepper=VALID_PEPPER,
+            jwt_secret_key="CHANGE_ME_GENERATE_DIFFERENT_32_PLUS_CHAR_JWT_SECRET",
         )
 
     with pytest.raises(ValidationError, match="placeholder"):
@@ -99,18 +204,7 @@ def test_production_blocks_placeholder_secrets() -> None:
             app_env="production",
             database_url="postgresql+asyncpg://user:CHANGE_ME@localhost:5432/aerofleet",
             api_key_pepper=VALID_PEPPER,
-        )
-
-
-def test_dev_context_requires_email() -> None:
-    with pytest.raises(ValidationError, match="DEV_OPERATOR_EMAIL"):
-        Settings(
-            _env_file=None,
-            app_env="development",
-            database_url=VALID_DB,
-            api_key_pepper=VALID_PEPPER,
-            enable_dev_operator_context=True,
-            dev_operator_email=None,
+            jwt_secret_key=VALID_JWT_SECRET,
         )
 
 
@@ -119,6 +213,7 @@ def test_cors_origins_parsing_and_wildcard_rejected() -> None:
         _env_file=None,
         database_url=VALID_DB,
         api_key_pepper=VALID_PEPPER,
+        jwt_secret_key=VALID_JWT_SECRET,
         cors_allowed_origins="http://127.0.0.1:5173/, http://localhost:5173",
     )
     assert cfg.cors_allowed_origins == ["http://127.0.0.1:5173", "http://localhost:5173"]
@@ -128,6 +223,7 @@ def test_cors_origins_parsing_and_wildcard_rejected() -> None:
             _env_file=None,
             database_url=VALID_DB,
             api_key_pepper=VALID_PEPPER,
+            jwt_secret_key=VALID_JWT_SECRET,
             cors_allowed_origins="*",
         )
 
@@ -136,5 +232,21 @@ def test_cors_origins_parsing_and_wildcard_rejected() -> None:
             _env_file=None,
             database_url=VALID_DB,
             api_key_pepper=VALID_PEPPER,
+            jwt_secret_key=VALID_JWT_SECRET,
             cors_allowed_origins="ftp://bad.example.com",
         )
+
+    for bad_origin in (
+        "https://app.example.com/path",
+        "https://app.example.com?foo=bar",
+        "https://app.example.com#section",
+        "https://user:pass@app.example.com",
+    ):
+        with pytest.raises(ValidationError, match="Invalid origin"):
+            Settings(
+                _env_file=None,
+                database_url=VALID_DB,
+                api_key_pepper=VALID_PEPPER,
+                jwt_secret_key=VALID_JWT_SECRET,
+                cors_allowed_origins=bad_origin,
+            )
