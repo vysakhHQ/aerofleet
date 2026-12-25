@@ -14,6 +14,7 @@ export interface TelemetrySocketOptions {
   url: string;
   onTelemetry: (event: TelemetryUpdatedEvent) => void;
   onStateChange: (state: ConnectionState, attempt: number) => void;
+  onOpen?: (isReconnect: boolean) => void;
   onReconnectOpen?: () => void;
   /** Called when a handshake closes before opening (browser may mask 4401/4403 as 1006). */
   verifyAuthOnHandshakeFailure?: () => Promise<boolean>;
@@ -51,6 +52,7 @@ export class TelemetrySocketClient {
   private readonly url: string;
   private readonly onTelemetry: (event: TelemetryUpdatedEvent) => void;
   private readonly onStateChange: (state: ConnectionState, attempt: number) => void;
+  private readonly onOpen?: (isReconnect: boolean) => void;
   private readonly onReconnectOpen?: () => void;
   private readonly verifyAuthOnHandshakeFailure?: () => Promise<boolean>;
   private readonly baseDelayMs: number;
@@ -72,6 +74,7 @@ export class TelemetrySocketClient {
     this.url = options.url;
     this.onTelemetry = options.onTelemetry;
     this.onStateChange = options.onStateChange;
+    this.onOpen = options.onOpen;
     this.onReconnectOpen = options.onReconnectOpen;
     this.verifyAuthOnHandshakeFailure = options.verifyAuthOnHandshakeFailure;
     this.baseDelayMs = options.baseDelayMs ?? 500;
@@ -98,6 +101,7 @@ export class TelemetrySocketClient {
       this.attempt = 0;
       this.onStateChange("connected", 0);
       this.startHeartbeat(ws);
+      this.onOpen?.(isReconnect);
       if (isReconnect) {
         this.onReconnectOpen?.();
       }

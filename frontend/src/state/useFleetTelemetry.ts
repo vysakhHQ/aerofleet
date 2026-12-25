@@ -23,11 +23,17 @@ export function useFleetTelemetry(config: AppEnvConfig) {
 
   const socketRef = useRef<TelemetrySocketClient | null>(null);
   const snapshotAbortRef = useRef<AbortController | null>(null);
+  const snapshotInFlightRef = useRef(false);
+  const snapshotLoadedRef = useRef(false);
 
   const loadSnapshot = useCallback(async (): Promise<"ok" | "unauthorized" | "error"> => {
-    snapshotAbortRef.current?.abort();
+    if (snapshotInFlightRef.current) {
+      return "ok";
+    }
+
     const controller = new AbortController();
     snapshotAbortRef.current = controller;
+    snapshotInFlightRef.current = true;
 
     try {
       const [dronesPage, alertsPage] = await Promise.all([
@@ -57,6 +63,7 @@ export function useFleetTelemetry(config: AppEnvConfig) {
         }
       }
 
+      snapshotLoadedRef.current = true;
       dispatch({
         type: "SNAPSHOT_LOADED",
         drones: dronesPage.items,
@@ -74,6 +81,11 @@ export function useFleetTelemetry(config: AppEnvConfig) {
           : "Unable to reach the AeroFleet API. Ensure the backend server is running.";
       dispatch({ type: "SNAPSHOT_ERROR", message, unauthorized: isAuth });
       return isAuth ? "unauthorized" : "error";
+    } finally {
+      if (snapshotAbortRef.current === controller) {
+        snapshotAbortRef.current = null;
+        snapshotInFlightRef.current = false;
+      }
     }
   }, [apiClient, config.maxHistoryPoints]);
 
@@ -101,8 +113,10 @@ export function useFleetTelemetry(config: AppEnvConfig) {
         onStateChange: (wsState, attempt) => {
           dispatch({ type: "CONNECTION_CHANGED", state: wsState, attempt });
         },
-        onReconnectOpen: () => {
-          void loadSnapshot();
+        onOpen: (isReconnect) => {
+          if (isReconnect || !snapshotLoadedRef.current) {
+            void loadSnapshot();
+          }
         },
         verifyAuthOnHandshakeFailure: async () => {
           try {
@@ -134,6 +148,7 @@ export function useFleetTelemetry(config: AppEnvConfig) {
       clearInterval(clockInterval);
       snapshotAbortRef.current?.abort();
       snapshotAbortRef.current = null;
+      snapshotInFlightRef.current = false;
       socketRef.current?.dispose();
       socketRef.current = null;
     };
