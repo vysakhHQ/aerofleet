@@ -1,13 +1,15 @@
 """Shared FastAPI dependencies for database sessions and authentication."""
 
 import uuid
+from collections.abc import Sequence
 from typing import Annotated
 
-from fastapi import Depends, Header
+from fastapi import Depends, Header, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AuthenticationError, AuthorizationError
+from app.core.realtime import TelemetryBroadcaster
 from app.core.security import extract_api_key_prefix, verify_drone_api_key
 from app.db.session import get_db_session
 from app.models.drone import Drone, DroneStatus
@@ -53,11 +55,11 @@ async def get_authenticated_drone(
     return drone
 
 
-async def get_current_operator_id(
-    session: DbSessionDep,
-    settings: SettingsDep,
+async def resolve_authorized_operator_id(
+    session: AsyncSession,
+    settings: Settings,
 ) -> uuid.UUID:
-    """Resolve the current operator ID for Milestone 1 owner-scoped routes.
+    """Shared Milestone 1–3 operator authorization helper for REST and WebSocket.
 
     Replaced directly by JWT verification in Milestone 4.
     Disabled by default and rejected at startup in staging/production.
@@ -79,5 +81,28 @@ async def get_current_operator_id(
     return user.id
 
 
+def is_origin_allowed(origin: str | None, allowed_origins: Sequence[str]) -> bool:
+    """Validate browser Origin header on WebSocket upgrades (non-browser clients omit it)."""
+    if not origin:
+        return True
+    normalized = origin.strip().rstrip("/").lower()
+    allowed_set = {item.strip().rstrip("/").lower() for item in allowed_origins if item.strip()}
+    return normalized in allowed_set
+
+
+def get_telemetry_broadcaster(request: Request) -> TelemetryBroadcaster:
+    """Return the app-scoped in-process TelemetryBroadcaster instance."""
+    return request.app.state.broadcaster
+
+
+async def get_current_operator_id(
+    session: DbSessionDep,
+    settings: SettingsDep,
+) -> uuid.UUID:
+    """Resolve the current operator ID for owner-scoped REST routes."""
+    return await resolve_authorized_operator_id(session, settings)
+
+
 AuthenticatedDroneDep = Annotated[Drone, Depends(get_authenticated_drone)]
 CurrentOperatorIdDep = Annotated[uuid.UUID, Depends(get_current_operator_id)]
+TelemetryBroadcasterDep = Annotated[TelemetryBroadcaster, Depends(get_telemetry_broadcaster)]

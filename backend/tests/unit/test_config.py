@@ -112,3 +112,29 @@ def test_dev_context_requires_email() -> None:
             enable_dev_operator_context=True,
             dev_operator_email=None,
         )
+
+
+def test_cors_origins_parsing_and_wildcard_rejected() -> None:
+    cfg = Settings(
+        _env_file=None,
+        database_url=VALID_DB,
+        api_key_pepper=VALID_PEPPER,
+        cors_allowed_origins="http://127.0.0.1:5173/, http://localhost:5173",
+    )
+    assert cfg.cors_allowed_origins == ["http://127.0.0.1:5173", "http://localhost:5173"]
+
+    with pytest.raises(ValidationError, match="wildcard"):
+        Settings(
+            _env_file=None,
+            database_url=VALID_DB,
+            api_key_pepper=VALID_PEPPER,
+            cors_allowed_origins="*",
+        )
+
+    with pytest.raises(ValidationError, match="http://"):
+        Settings(
+            _env_file=None,
+            database_url=VALID_DB,
+            api_key_pepper=VALID_PEPPER,
+            cors_allowed_origins="ftp://bad.example.com",
+        )

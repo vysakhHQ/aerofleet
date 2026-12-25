@@ -1,10 +1,10 @@
 """Environment-based application configuration with fail-fast safety guards."""
 
 from functools import lru_cache
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 AppEnv = Literal["development", "test", "staging", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     api_key_pepper: SecretStr
 
     telemetry_max_future_skew_seconds: int = Field(default=300, ge=0, le=86_400)
+
+    # Explicit browser origins allowed for CORS and WebSocket upgrades (empty = deny cross-origin).
+    cors_allowed_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
 
     # Milestone 1 temporary bridge until JWT authentication is added in Milestone 4.
     enable_dev_operator_context: bool = False
@@ -68,6 +71,43 @@ class Settings(BaseSettings):
         if not normalized.startswith("/"):
             raise ValueError("API_V1_PREFIX must start with '/'.")
         return normalized
+
+    @field_validator("cors_allowed_origins", mode="before")
+    @classmethod
+    def parse_cors_allowed_origins(cls, value: object) -> list[str]:
+        if value is None or value == "":
+            return []
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return []
+            if stripped.startswith("["):
+                import json
+
+                parsed = json.loads(stripped)
+                if not isinstance(parsed, list):
+                    raise ValueError("CORS_ALLOWED_ORIGINS JSON value must be a list of origins.")
+                raw_items = [str(item) for item in parsed]
+            else:
+                raw_items = stripped.split(",")
+        elif isinstance(value, list):
+            raw_items = [str(item) for item in value]
+        else:
+            raise ValueError("CORS_ALLOWED_ORIGINS must be a comma-separated string or list.")
+
+        origins: list[str] = []
+        for item in raw_items:
+            origin = item.strip().rstrip("/")
+            if not origin:
+                continue
+            if origin == "*":
+                raise ValueError("CORS_ALLOWED_ORIGINS must not contain wildcard '*'.")
+            if not (origin.startswith("http://") or origin.startswith("https://")):
+                raise ValueError(
+                    "Each entry in CORS_ALLOWED_ORIGINS must start with 'http://' or 'https://'."
+                )
+            origins.append(origin)
+        return origins
 
     @field_validator("dev_operator_email", "dev_seed_operator_email")
     @classmethod

@@ -10,6 +10,7 @@ from app.core.exceptions import (
     DomainValidationError,
     NotFoundError,
 )
+from app.core.realtime import TelemetryBroadcaster
 from app.models.drone import Drone
 from app.models.telemetry import Telemetry
 from app.repositories.drone_repo import DroneRepository
@@ -20,11 +21,17 @@ from app.schemas.telemetry import TelemetryIngestRequest
 class TelemetryService:
     """Handles validated telemetry ingestion and owner-scoped queries."""
 
-    def __init__(self, session: AsyncSession, max_future_skew_seconds: int = 300) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        max_future_skew_seconds: int = 300,
+        broadcaster: TelemetryBroadcaster | None = None,
+    ) -> None:
         self._session = session
         self._drone_repo = DroneRepository(session)
         self._telemetry_repo = TelemetryRepository(session)
         self._max_future_skew = timedelta(seconds=max_future_skew_seconds)
+        self._broadcaster = broadcaster
 
     async def ingest_telemetry(
         self,
@@ -65,6 +72,8 @@ class TelemetryService:
         saved = await self._telemetry_repo.add(record)
         await self._drone_repo.touch_last_seen(authenticated_drone, saved.received_at)
         await self._session.commit()
+        if self._broadcaster is not None:
+            await self._broadcaster.publish_telemetry(authenticated_drone.owner_id, saved)
         return saved
 
     async def list_telemetry(

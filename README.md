@@ -4,7 +4,7 @@ Production-oriented drone fleet telemetry platform.
 
 ## Current Status
 
-**Milestone 2: Python Five-Drone Simulator** (branch: `feat/milestone-2-simulator`; built on Milestone 1 `main` at `bfedfd7`).
+**Milestone 3: Live Dashboard** (branch: `feat/milestone-3-dashboard`; built on Milestone 2 merge `6fb8ddc`).
 
 Implemented in Milestone 1:
 - FastAPI REST API (`/api/v1`) with standardized JSON error envelope and `X-Request-ID` correlation headers
@@ -25,7 +25,15 @@ Implemented in Milestone 2:
 - Per-drone fault isolation, cooperative graceful shutdown (Windows + POSIX), redacted API-key logging, and transmission statistics
 - Simulator unit/client/runner test suite using `httpx.MockTransport`
 
-Not yet implemented (scheduled for future milestones): frontend UI, WebSockets, JWT authentication, PX4/MAVLink ingestion, CI/CD, and Terraform/AWS infrastructure.
+Implemented in Milestone 3:
+- Configurable CORS origins (`CORS_ALLOWED_ORIGINS`, wildcard `*` rejected)
+- In-process, owner-scoped `TelemetryBroadcaster` (`backend/app/core/realtime.py`) publishing strictly after successful DB commit (single-worker; no external broker)
+- Authenticated WebSocket stream at `WS /api/v1/ws/telemetry` reusing operator role authorization and validating browser `Origin` headers
+- Dark operational dashboard (`frontend/`): React + TypeScript + Vite + Tailwind CSS + React Leaflet/OpenStreetMap + Recharts
+- REST snapshot + live WebSocket updates with deduplication, out-of-order protection, bounded chart history, staleness clock, bounded reconnect backoff, and alerts acknowledgement
+- Backend WebSocket/CORS integration tests and frontend Vitest unit/component tests
+
+Not yet implemented (scheduled for future milestones): JWT authentication & login UI, PX4/MAVLink ingestion, CI/CD, and Terraform/AWS infrastructure.
 
 ## Architecture Overview
 
@@ -34,26 +42,44 @@ aerofleet/
 ├── .env.example
 ├── .gitignore
 ├── README.md
-└── backend/
-    ├── pyproject.toml
-    ├── requirements.lock.txt
-    ├── alembic.ini
-    ├── alembic/
-    │   ├── env.py
-    │   └── versions/0001_initial_schema.py
-    ├── scripts/seed_dev.py
-    ├── app/
-    │   ├── main.py
-    │   ├── core/          # config, security, logging, exceptions
-    │   ├── db/            # SQLAlchemy Base and async session management
-    │   ├── models/        # User, Drone, Telemetry, Alert ORM models
-    │   ├── schemas/       # Pydantic v2 request/response schemas
-    │   ├── repositories/  # Async data-access layer
-    │   ├── services/      # Business logic & ownership enforcement
-    │   └── api/           # FastAPI dependencies and v1 routers
-    └── tests/
-        ├── unit/          # Config, security, schema validation
-        └── integration/   # Migrations, health, drones, telemetry, alerts
+├── backend/
+│   ├── pyproject.toml
+│   ├── requirements.lock.txt
+│   ├── alembic.ini
+│   ├── alembic/
+│   │   ├── env.py
+│   │   └── versions/0001_initial_schema.py
+│   ├── scripts/seed_dev.py
+│   ├── app/
+│   │   ├── main.py
+│   │   ├── core/          # config, security, logging, exceptions, realtime
+│   │   ├── db/            # SQLAlchemy Base and async session management
+│   │   ├── models/        # User, Drone, Telemetry, Alert ORM models
+│   │   ├── schemas/       # Pydantic v2 request/response schemas
+│   │   ├── repositories/  # Async data-access layer
+│   │   ├── services/      # Business logic & ownership enforcement
+│   │   └── api/           # FastAPI dependencies, v1 REST & WebSocket routers
+│   └── tests/
+│       ├── unit/          # Config, security, schema validation
+│       └── integration/   # Migrations, health, drones, telemetry, alerts, ws
+├── simulator/
+│   ├── .env.example
+│   ├── pyproject.toml
+│   ├── requirements.lock.txt
+│   ├── aerofleet_sim/     # Five-drone asyncio flight model, HTTP client & runner
+│   └── tests/
+└── frontend/
+    ├── .env.example
+    ├── package.json
+    ├── package-lock.json
+    ├── vite.config.ts
+    └── src/
+        ├── config/        # Validated VITE_* environment config
+        ├── types/         # Strict TypeScript mirrors of backend schemas
+        ├── services/      # REST API client and resilient WebSocket client
+        ├── state/         # Pure fleet reducer, selectors & hook
+        ├── components/    # TopBar, DroneList, FleetMap, DetailPanel, Charts, Alerts
+        └── test/          # Vitest unit & component tests
 ```
 
 ### Key Design Decisions
@@ -152,6 +178,7 @@ Interactive OpenAPI documentation is available at `http://127.0.0.1:8000/docs`.
 | `GET` | `/alerts` | Operator* | List alerts across operator's drones (optional `drone_id`, `severity`, `acknowledged`, pagination) |
 | `PATCH` | `/alerts/{alert_id}/acknowledge` | Operator* | Acknowledge owned alert idempotently (preserves initial `acknowledged_by` / `acknowledged_at`) |
 | `GET` | `/drones/{drone_id}/alerts` | Operator* | List alerts for a specific owned drone (retained convenience route; optional `severity`, `acknowledged`, pagination) |
+| `WS` | `/ws/telemetry` | Operator* + `Origin` | Stream committed `telemetry.updated` events strictly for the authorized operator's drones (supports `{"type":"ping"}` → `{"type":"pong"}`) |
 
 \* Operator routes use the guarded dev operator context in Milestone 1 (disabled by default; replaced by JWT authentication in Milestone 4). Only active `operator` and `admin` roles are permitted (`403` for `viewer`, `401` for missing/inactive accounts). Cross-owner resource access returns `404` for single-resource routes (`drones/{drone_id}`, `alerts/{alert_id}/acknowledge`, and nested routes); filtering `GET /alerts` by another operator's `drone_id` returns an empty paginated result (`200 OK`, `total: 0`) without leaking existence.
 
@@ -230,3 +257,74 @@ cd simulator
 .\.venv\Scripts\ruff.exe format --check .
 .\.venv\Scripts\pytest.exe -v
 ```
+
+## Milestone 3: Live Dashboard (`frontend/`)
+
+The live dashboard is a React + TypeScript + Vite application using Tailwind CSS, React Leaflet with OpenStreetMap tiles, and Recharts. It loads an initial REST snapshot, opens one owner-scoped WebSocket connection (`WS /api/v1/ws/telemetry`), deduplicates telemetry by database `id`, preserves chronological history up to `VITE_MAX_HISTORY_POINTS`, and recalculates connectivity status on a timer (`<=10s` Online / Active Flight when armed, `10-30s` Stale, `>30s` or no data Offline) independently of the persisted `drone.status` column.
+
+### 1. Backend Environment for Local Dashboard
+
+Ensure the backend `.env` (or process env) includes:
+
+```dotenv
+APP_ENV=development
+ENABLE_DEV_OPERATOR_CONTEXT=true
+DEV_OPERATOR_EMAIL=operator@example.com
+CORS_ALLOWED_ORIGINS=http://127.0.0.1:5173,http://localhost:5173
+```
+
+Never enable `ENABLE_DEV_OPERATOR_CONTEXT` in `staging` or `production` (startup fails fast), and never put drone API keys or backend secrets in `frontend/.env` (`VITE_*` variables are bundled into browser code).
+
+### 2. Install and Run the Frontend
+
+```powershell
+cd frontend
+npm ci
+# Optional: Copy-Item .env.example .env to customize thresholds or API origin
+npm run dev
+```
+
+Open `http://127.0.0.1:5173`. Vite proxies `/api` (both HTTP and WebSocket upgrades) to `VITE_DEV_PROXY_TARGET` (default `http://127.0.0.1:8000`).
+
+### 3. Frontend Quality Checks & Build
+
+```powershell
+cd frontend
+npm run lint
+npx tsc -b --noEmit
+npm test -- --run
+npm run build
+```
+
+### 4. WebSocket Event Contract
+
+`WS /api/v1/ws/telemetry` rejects disallowed browser `Origin` headers (`4403`), inactive/missing/disabled operator context (`4401`), and `viewer` role (`4403`) before accepting. Because browsers often mask pre-accept rejections as close code `1006`, the frontend confirms authorization via REST before opening the socket and re-checks REST auth after any failed handshake to avoid infinite reconnect loops.
+
+```json
+{
+  "type": "telemetry.updated",
+  "drone_id": "<uuid>",
+  "last_seen_at": "2026-12-25T07:27:42.085008Z",
+  "telemetry": {
+    "id": 42,
+    "drone_id": "<uuid>",
+    "recorded_at": "...",
+    "received_at": "...",
+    "latitude": 12.9716,
+    "longitude": 77.5946,
+    "altitude_m": 65.5,
+    "heading_deg": 90.0,
+    "ground_speed_mps": 9.8,
+    "vertical_speed_mps": 0.4,
+    "battery_pct": 88.2,
+    "battery_voltage_v": 24.6,
+    "flight_mode": "AUTO_MISSION",
+    "armed": true,
+    "gps_satellites": 15,
+    "gps_fix_type": "RTK_FIXED",
+    "signal_strength_dbm": -55
+  }
+}
+```
+
+> **Single-worker scope:** `TelemetryBroadcaster` is in-process memory only. Multi-worker deployments require a shared pub/sub broker in a later milestone.
