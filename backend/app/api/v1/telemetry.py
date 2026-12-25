@@ -10,6 +10,7 @@ from app.api.deps import (
     CurrentOperatorIdDep,
     DbSessionDep,
     SettingsDep,
+    TelemetryBroadcasterDep,
 )
 from app.schemas.common import PaginatedResponse
 from app.schemas.telemetry import TelemetryIngestRequest, TelemetryResponse
@@ -29,11 +30,13 @@ async def ingest_telemetry(
     authenticated_drone: AuthenticatedDroneDep,
     session: DbSessionDep,
     settings: SettingsDep,
+    broadcaster: TelemetryBroadcasterDep,
 ) -> TelemetryResponse:
     """Ingest a telemetry sample authenticated via X-Drone-API-Key."""
     service = TelemetryService(
         session,
         max_future_skew_seconds=settings.telemetry_max_future_skew_seconds,
+        broadcaster=broadcaster,
     )
     record = await service.ingest_telemetry(
         path_drone_id=drone_id,
