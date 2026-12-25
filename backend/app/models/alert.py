@@ -33,8 +33,13 @@ class AlertSeverity(StrEnum):
     CRITICAL = "critical"
 
 
+class AlertType(StrEnum):
+    LOW_BATTERY = "low_battery"
+    OFFLINE = "offline"
+
+
 class Alert(Base):
-    """Alert generated for a drone (rule engine deferred to later milestones)."""
+    """Alert generated for a drone by telemetry rules or offline detection."""
 
     __tablename__ = "alerts"
     __table_args__ = (
@@ -52,6 +57,13 @@ class Alert(Base):
             "ix_alerts_active_drone_severity",
             "drone_id",
             "severity",
+            postgresql_where=text("resolved_at IS NULL"),
+        ),
+        Index(
+            "uq_alerts_active_drone_type",
+            "drone_id",
+            "alert_type",
+            unique=True,
             postgresql_where=text("resolved_at IS NULL"),
         ),
     )

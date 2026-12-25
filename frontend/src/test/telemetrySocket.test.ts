@@ -194,4 +194,47 @@ describe("TelemetrySocketClient", () => {
 
     expect(sockets).toHaveLength(1);
   });
+
+  it("parses valid alert.updated events and ignores malformed payloads", () => {
+    const sockets: FakeSocket[] = [];
+    const alerts: string[] = [];
+
+    const client = new TelemetrySocketClient({
+      url: "ws://test/api/v1/ws/telemetry",
+      onTelemetry: () => {},
+      onAlert: (ev) => alerts.push(`${ev.alert.id}:${ev.alert.severity}`),
+      onStateChange: () => {},
+      createSocket: () => {
+        const ws = new FakeSocket();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    client.connect();
+    sockets[0].triggerOpen();
+    sockets[0].triggerMessage(JSON.stringify({ type: "alert.updated", drone_id: "d1" }));
+    sockets[0].triggerMessage(
+      JSON.stringify({
+        type: "alert.updated",
+        drone_id: "d1",
+        alert: {
+          id: "a-1",
+          drone_id: "d1",
+          telemetry_id: 9,
+          alert_type: "low_battery",
+          severity: "critical",
+          message: "Battery critical",
+          acknowledged: false,
+          acknowledged_by: null,
+          acknowledged_at: null,
+          created_at: "2026-12-25T07:00:05Z",
+          resolved_at: null,
+        },
+      }),
+    );
+
+    expect(alerts).toEqual(["a-1:critical"]);
+    client.dispose();
+  });
 });

@@ -24,9 +24,9 @@ export function StatusBanner({
         className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-500/40 bg-rose-950/50 px-4 py-2 text-xs text-rose-200"
       >
         <div>
-          <strong className="font-semibold">Operator authorization required.</strong>{" "}
+          <strong className="font-semibold">Access restricted.</strong>{" "}
           {errorMessage ??
-            "The backend rejected this session (HTTP 401/403). Verify ENABLE_DEV_OPERATOR_CONTEXT and DEV_OPERATOR_EMAIL in development (full JWT login arrives in Milestone 4)."}
+            "Your account does not have permission to view operator fleet telemetry. Sign in with an operator or admin account."}
         </div>
         <button
           type="button"

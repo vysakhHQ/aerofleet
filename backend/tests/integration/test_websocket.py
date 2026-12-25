@@ -401,9 +401,13 @@ async def test_telemetry_service_does_not_broadcast_on_failed_commit(
         def __init__(self) -> None:
             super().__init__()
             self.called = False
+            self.alert_called = False
 
         async def publish_telemetry(self, owner_id: uuid.UUID, record: Telemetry) -> None:
             self.called = True
+
+        async def publish_alert(self, owner_id: uuid.UUID, alert) -> None:
+            self.alert_called = True
 
     spy = _SpyBroadcaster()
     service = TelemetryService(db_session, broadcaster=spy)
@@ -424,7 +428,7 @@ async def test_telemetry_service_does_not_broadcast_on_failed_commit(
                     latitude=12.97,
                     longitude=77.59,
                     altitude_m=40.0,
-                    battery_pct=90.0,
+                    battery_pct=5.0,
                 ),
             )
     finally:
@@ -432,6 +436,7 @@ async def test_telemetry_service_does_not_broadcast_on_failed_commit(
         await db_session.rollback()
 
     assert spy.called is False
+    assert spy.alert_called is False
     persisted = (
         (await db_session.execute(select(Telemetry).where(Telemetry.drone_id == drone_id)))
         .scalars()

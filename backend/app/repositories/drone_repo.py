@@ -6,7 +6,7 @@ from datetime import datetime
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.drone import Drone
+from app.models.drone import Drone, DroneStatus
 
 
 class DroneRepository:
@@ -50,6 +50,28 @@ class DroneRepository:
         )
         items = list((await self._session.execute(stmt)).scalars().all())
         return items, total
+
+    async def list_offline_candidates(
+        self,
+        cutoff: datetime,
+        *,
+        for_update: bool = False,
+        skip_locked: bool = False,
+    ) -> list[Drone]:
+        """Return non-retired drones that have reported previously and are past cutoff."""
+        stmt = (
+            select(Drone)
+            .where(
+                Drone.status != DroneStatus.RETIRED.value,
+                Drone.last_seen_at.is_not(None),
+                Drone.last_seen_at <= cutoff,
+            )
+            .order_by(Drone.last_seen_at.asc(), Drone.id.asc())
+        )
+        if for_update:
+            stmt = stmt.with_for_update(skip_locked=skip_locked)
+        result = await self._session.execute(stmt)
+        return list(result.scalars().all())
 
     async def touch_last_seen(self, drone: Drone, received_at: datetime) -> None:
         drone.last_seen_at = received_at

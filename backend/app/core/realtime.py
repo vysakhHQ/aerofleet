@@ -1,4 +1,4 @@
-"""In-process, owner-scoped WebSocket telemetry broadcaster (single-worker)."""
+"""In-process, owner-scoped WebSocket telemetry and alert broadcaster (single-worker)."""
 
 import asyncio
 import logging
@@ -7,7 +7,9 @@ from typing import Any
 
 from fastapi import WebSocket
 
+from app.models.alert import Alert
 from app.models.telemetry import Telemetry
+from app.schemas.alert import AlertResponse
 from app.schemas.telemetry import TelemetryResponse
 
 logger = logging.getLogger(__name__)
@@ -24,11 +26,21 @@ def build_telemetry_event(record: Telemetry) -> dict[str, Any]:
     }
 
 
+def build_alert_event(alert: Alert) -> dict[str, Any]:
+    """Serialize a committed Alert record into the WebSocket event envelope."""
+    payload = AlertResponse.model_validate(alert).model_dump(mode="json")
+    return {
+        "type": "alert.updated",
+        "drone_id": str(alert.drone_id),
+        "alert": payload,
+    }
+
+
 class TelemetryBroadcaster:
-    """Tracks WebSocket connections keyed by owner_id and fans out telemetry events.
+    """Tracks WebSocket connections keyed by owner_id and fans out live fleet events.
 
     Single-process only (no external broker). Dead sockets are pruned automatically
-    and send failures never abort successful telemetry ingestion.
+    and send failures never abort successful database writes.
     """
 
     def __init__(self) -> None:
@@ -57,14 +69,12 @@ class TelemetryBroadcaster:
                 return len(self._connections.get(owner_id, ()))
             return sum(len(sockets) for sockets in self._connections.values())
 
-    async def publish_telemetry(self, owner_id: uuid.UUID, record: Telemetry) -> None:
-        """Broadcast a committed telemetry record strictly to its owner's sockets."""
+    async def _broadcast(self, owner_id: uuid.UUID, event: dict[str, Any]) -> None:
         async with self._lock:
             targets = list(self._connections.get(owner_id, ()))
         if not targets:
             return
 
-        event = build_telemetry_event(record)
         stale: list[WebSocket] = []
         for ws in targets:
             try:
@@ -85,6 +95,14 @@ class TelemetryBroadcaster:
                         sockets.discard(ws)
                     if not sockets:
                         del self._connections[owner_id]
+
+    async def publish_telemetry(self, owner_id: uuid.UUID, record: Telemetry) -> None:
+        """Broadcast a committed telemetry record strictly to its owner's sockets."""
+        await self._broadcast(owner_id, build_telemetry_event(record))
+
+    async def publish_alert(self, owner_id: uuid.UUID, alert: Alert) -> None:
+        """Broadcast a committed alert transition strictly to its owner's sockets."""
+        await self._broadcast(owner_id, build_alert_event(alert))
 
     async def close_all(self) -> None:
         """Close all active WebSocket connections gracefully during app shutdown."""

@@ -264,4 +264,83 @@ describe("useFleetTelemetry snapshot recovery", () => {
     unmount();
     expect(activeSocket.closed).toBe(true);
   });
+
+  it("handles live alert.updated events, unauthorized callback without loops, and enabled=false cleanup", async () => {
+    const nowIso = new Date().toISOString();
+    const fetchMock = vi.fn().mockImplementation((input: string) => {
+      if (input.includes("/drones?")) {
+        return Promise.resolve(okResponse({ items: [makeDrone()], total: 1, limit: 200, offset: 0 }));
+      }
+      if (input.includes("/drones/d1/telemetry?")) {
+        return Promise.resolve(okResponse({ items: [], total: 0, limit: 120, offset: 0 }));
+      }
+      if (input.includes("/alerts?")) {
+        return Promise.resolve(okResponse({ items: [], total: 0, limit: 100, offset: 0 }));
+      }
+      return Promise.resolve(new Response("Not Found", { status: 404 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const onUnauthorized = vi.fn();
+
+    const { result, rerender } = renderHook(
+      ({ enabled }: { enabled: boolean }) =>
+        useFleetTelemetry(TEST_CONFIG, { enabled, onUnauthorized }),
+      { initialProps: { enabled: true } },
+    );
+
+    await waitFor(() => {
+      expect(result.current.state.loadState).toBe("ready");
+      expect(ControlledWebSocket.instances).toHaveLength(1);
+    });
+    const ws = ControlledWebSocket.instances[0];
+
+    await act(async () => {
+      ws.triggerOpen();
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: "alert.updated",
+          drone_id: "d1",
+          alert: {
+            id: "live-a1",
+            drone_id: "d1",
+            telemetry_id: 1,
+            alert_type: "offline",
+            severity: "warning",
+            message: "Drone offline",
+            acknowledged: false,
+            acknowledged_by: null,
+            acknowledged_at: null,
+            created_at: nowIso,
+            resolved_at: null,
+          },
+        }),
+      } as MessageEvent);
+    });
+    expect(result.current.state.alerts).toHaveLength(1);
+    expect(result.current.state.alerts[0].id).toBe("live-a1");
+
+    // Flipping enabled=false (logout) disposes WS and clears fleet state.
+    rerender({ enabled: false });
+    await waitFor(() => {
+      expect(ws.closed).toBe(true);
+      expect(result.current.state.droneOrder).toEqual([]);
+      expect(result.current.state.alerts).toEqual([]);
+    });
+
+    // Unauthorized snapshot triggers onUnauthorized once and never opens WS.
+    fetchMock.mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error: { code: "authentication_failed", message: "Authentication required." },
+          request_id: "req-unauth",
+        }),
+        { status: 401, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    rerender({ enabled: true });
+    await waitFor(() => {
+      expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    });
+    expect(ControlledWebSocket.instances).toHaveLength(1);
+  });
 });

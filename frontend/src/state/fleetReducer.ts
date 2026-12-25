@@ -41,7 +41,8 @@ export type FleetAction =
   | { type: "DRONE_SELECTED"; droneId: string | null }
   | { type: "SEARCH_CHANGED"; query: string }
   | { type: "CONNECTION_CHANGED"; state: ConnectionState; attempt: number }
-  | { type: "CLOCK_TICK"; nowMs: number };
+  | { type: "CLOCK_TICK"; nowMs: number }
+  | { type: "RESET_FLEET"; nowMs: number };
 
 export function createInitialFleetState(maxHistoryPoints: number, nowMs = Date.now()): FleetState {
   return {
@@ -104,6 +105,21 @@ function pickLaterIso(current: string | null, candidate: string | null): string 
   return candMs > curMs ? candidate : current;
 }
 
+function compareAlertsOrder(a: AlertResponse, b: AlertResponse): number {
+  const timeA = Date.parse(a.created_at);
+  const timeB = Date.parse(b.created_at);
+  if (timeA !== timeB) return timeB - timeA;
+  return a.id.localeCompare(b.id);
+}
+
+function deduplicateAndSortAlerts(alerts: AlertResponse[]): AlertResponse[] {
+  const byId = new Map<string, AlertResponse>();
+  for (const alert of alerts) {
+    byId.set(alert.id, alert);
+  }
+  return Array.from(byId.values()).sort(compareAlertsOrder);
+}
+
 export function fleetReducer(state: FleetState, action: FleetAction): FleetState {
   switch (action.type) {
     case "SNAPSHOT_LOADED": {
@@ -146,7 +162,7 @@ export function fleetReducer(state: FleetState, action: FleetAction): FleetState
         droneOrder,
         history,
         latestTelemetry,
-        alerts: action.alerts,
+        alerts: deduplicateAndSortAlerts(action.alerts),
         selectedDroneId,
         loadState: "ready",
         errorMessage: null,
@@ -195,12 +211,12 @@ export function fleetReducer(state: FleetState, action: FleetAction): FleetState
     }
 
     case "ALERT_UPDATED": {
-      const exists = state.alerts.some((a) => a.id === action.alert.id);
+      // Ignore events for drones absent from the operator's loaded fleet snapshot.
+      if (!state.drones[action.alert.drone_id]) return state;
       return {
         ...state,
-        alerts: exists
-          ? state.alerts.map((a) => (a.id === action.alert.id ? action.alert : a))
-          : [action.alert, ...state.alerts],
+        // Place incoming update last so it overwrites any older copy with the same id.
+        alerts: deduplicateAndSortAlerts([...state.alerts, action.alert]),
       };
     }
 
@@ -219,5 +235,8 @@ export function fleetReducer(state: FleetState, action: FleetAction): FleetState
 
     case "CLOCK_TICK":
       return { ...state, nowMs: action.nowMs };
+
+    case "RESET_FLEET":
+      return createInitialFleetState(state.maxHistoryPoints, action.nowMs);
   }
 }

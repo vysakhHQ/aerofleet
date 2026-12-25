@@ -1,4 +1,4 @@
-import type { ConnectionState, TelemetryUpdatedEvent } from "../types/api";
+import type { AlertUpdatedEvent, ConnectionState, TelemetryUpdatedEvent } from "../types/api";
 
 export interface SocketLike {
   onopen: ((event: Event) => void) | null;
@@ -13,6 +13,7 @@ export interface SocketLike {
 export interface TelemetrySocketOptions {
   url: string;
   onTelemetry: (event: TelemetryUpdatedEvent) => void;
+  onAlert?: (event: AlertUpdatedEvent) => void;
   onStateChange: (state: ConnectionState, attempt: number) => void;
   onOpen?: (isReconnect: boolean) => void;
   onReconnectOpen?: () => void;
@@ -45,12 +46,32 @@ function isTelemetryUpdatedEvent(value: unknown): value is TelemetryUpdatedEvent
   );
 }
 
+function isAlertUpdatedEvent(value: unknown): value is AlertUpdatedEvent {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as Record<string, unknown>;
+  if (candidate.type !== "alert.updated") return false;
+  if (typeof candidate.drone_id !== "string") return false;
+  const a = candidate.alert;
+  if (typeof a !== "object" || a === null) return false;
+  const alert = a as Record<string, unknown>;
+  return (
+    typeof alert.id === "string" &&
+    typeof alert.drone_id === "string" &&
+    typeof alert.alert_type === "string" &&
+    (alert.severity === "info" || alert.severity === "warning" || alert.severity === "critical") &&
+    typeof alert.message === "string" &&
+    typeof alert.acknowledged === "boolean" &&
+    typeof alert.created_at === "string"
+  );
+}
+
 const AUTH_REJECT_CLOSE_CODES = new Set([4401, 4403]);
 const WS_OPEN = 1;
 
 export class TelemetrySocketClient {
   private readonly url: string;
   private readonly onTelemetry: (event: TelemetryUpdatedEvent) => void;
+  private readonly onAlert?: (event: AlertUpdatedEvent) => void;
   private readonly onStateChange: (state: ConnectionState, attempt: number) => void;
   private readonly onOpen?: (isReconnect: boolean) => void;
   private readonly onReconnectOpen?: () => void;
@@ -73,6 +94,7 @@ export class TelemetrySocketClient {
   constructor(options: TelemetrySocketOptions) {
     this.url = options.url;
     this.onTelemetry = options.onTelemetry;
+    this.onAlert = options.onAlert;
     this.onStateChange = options.onStateChange;
     this.onOpen = options.onOpen;
     this.onReconnectOpen = options.onReconnectOpen;
@@ -118,6 +140,8 @@ export class TelemetrySocketClient {
       }
       if (isTelemetryUpdatedEvent(parsed)) {
         this.onTelemetry(parsed);
+      } else if (isAlertUpdatedEvent(parsed)) {
+        this.onAlert?.(parsed);
       }
     };
 

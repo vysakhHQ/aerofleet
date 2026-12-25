@@ -1,3 +1,4 @@
+export type UserRole = "admin" | "operator" | "viewer";
 export type DroneAdminStatus = "offline" | "online" | "in_flight" | "maintenance" | "retired";
 export type AlertSeverity = "info" | "warning" | "critical";
 export type LiveLinkStatus = "active_flight" | "online" | "stale" | "offline";
@@ -7,6 +8,22 @@ export type ConnectionState =
   | "reconnecting"
   | "disconnected"
   | "unauthorized";
+
+export interface UserResponse {
+  id: string;
+  email: string;
+  full_name: string;
+  role: UserRole;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AuthResponse {
+  user: UserResponse;
+  csrf_token: string;
+  expires_at: string;
+}
 
 export interface DroneResponse {
   id: string;
@@ -80,8 +97,14 @@ export interface TelemetryUpdatedEvent {
   telemetry: TelemetryResponse;
 }
 
+export interface AlertUpdatedEvent {
+  type: "alert.updated";
+  drone_id: string;
+  alert: AlertResponse;
+}
+
 export interface PongEvent {
   type: "pong";
 }
 
-export type ServerWsEvent = TelemetryUpdatedEvent | PongEvent;
+export type ServerWsEvent = TelemetryUpdatedEvent | AlertUpdatedEvent | PongEvent;

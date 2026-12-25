@@ -31,7 +31,8 @@ export function AlertsPanel({ alerts, drones, onAcknowledge }: AlertsPanelProps)
           Fleet Alerts
         </span>
         <span className="font-mono text-[10px] text-slate-400">
-          {alerts.filter((a) => !a.acknowledged).length} open / {alerts.length} total
+          {alerts.filter((a) => !a.resolved_at).length} active ·{" "}
+          {alerts.filter((a) => !a.acknowledged).length} unack / {alerts.length} total
         </span>
       </div>
 
@@ -58,7 +59,8 @@ export function AlertsPanel({ alerts, drones, onAcknowledge }: AlertsPanelProps)
                 <th className="px-2.5 py-1.5 font-medium">Type</th>
                 <th className="px-2.5 py-1.5 font-medium">Message</th>
                 <th className="px-2.5 py-1.5 font-medium">Created</th>
-                <th className="px-2.5 py-1.5 text-right font-medium">Status</th>
+                <th className="px-2.5 py-1.5 font-medium">State</th>
+                <th className="px-2.5 py-1.5 text-right font-medium">Ack</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#1e293b]">
@@ -83,6 +85,15 @@ export function AlertsPanel({ alerts, drones, onAcknowledge }: AlertsPanelProps)
                     <td className="px-2.5 py-1.5 text-slate-200">{alert.message}</td>
                     <td className="px-2.5 py-1.5 font-mono text-[10px] text-slate-400 tabular-nums">
                       {formatUtcTime(alert.created_at)}
+                    </td>
+                    <td className="px-2.5 py-1.5 font-mono text-[10px] tabular-nums">
+                      {alert.resolved_at ? (
+                        <span className="text-slate-400">
+                          RESOLVED {formatUtcTime(alert.resolved_at)}
+                        </span>
+                      ) : (
+                        <span className="text-amber-300">ACTIVE</span>
+                      )}
                     </td>
                     <td className="px-2.5 py-1.5 text-right">
                       {alert.acknowledged ? (

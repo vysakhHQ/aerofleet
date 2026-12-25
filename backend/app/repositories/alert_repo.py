@@ -2,7 +2,8 @@
 
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.alert import Alert, AlertSeverity
@@ -66,6 +67,53 @@ class AlertRepository:
         )
         if for_update:
             stmt = stmt.with_for_update(of=Alert)
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def get_active_by_drone_and_type(
+        self,
+        drone_id: uuid.UUID,
+        alert_type: str,
+        *,
+        for_update: bool = False,
+    ) -> Alert | None:
+        stmt = select(Alert).where(
+            Alert.drone_id == drone_id,
+            Alert.alert_type == alert_type,
+            Alert.resolved_at.is_(None),
+        )
+        if for_update:
+            stmt = stmt.with_for_update()
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def insert_active_if_absent(
+        self,
+        *,
+        drone_id: uuid.UUID,
+        telemetry_id: int | None,
+        alert_type: str,
+        severity: str,
+        message: str,
+    ) -> Alert | None:
+        """Atomically insert an active alert unless one already exists for (drone, type)."""
+        stmt = (
+            pg_insert(Alert)
+            .values(
+                id=uuid.uuid4(),
+                drone_id=drone_id,
+                telemetry_id=telemetry_id,
+                alert_type=alert_type,
+                severity=severity,
+                message=message,
+                acknowledged=False,
+            )
+            .on_conflict_do_nothing(
+                index_elements=[Alert.drone_id, Alert.alert_type],
+                index_where=text("resolved_at IS NULL"),
+            )
+            .returning(Alert)
+        )
         result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
 

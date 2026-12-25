@@ -4,7 +4,7 @@ import uuid
 
 from fastapi import APIRouter, Query
 
-from app.api.deps import CurrentOperatorIdDep, DbSessionDep
+from app.api.deps import CurrentOperatorIdDep, DbSessionDep, TelemetryBroadcasterDep
 from app.models.alert import AlertSeverity
 from app.schemas.alert import AlertResponse
 from app.schemas.common import PaginatedResponse
@@ -47,9 +47,10 @@ async def acknowledge_alert(
     alert_id: uuid.UUID,
     operator_id: CurrentOperatorIdDep,
     session: DbSessionDep,
+    broadcaster: TelemetryBroadcasterDep,
 ) -> AlertResponse:
     """Acknowledge an owned alert idempotently, preserving initial audit metadata."""
-    service = AlertService(session)
+    service = AlertService(session, broadcaster=broadcaster)
     alert = await service.acknowledge_alert(alert_id=alert_id, operator_id=operator_id)
     return AlertResponse.model_validate(alert)
 

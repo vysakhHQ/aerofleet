@@ -4,7 +4,7 @@ Production-oriented drone fleet telemetry platform.
 
 ## Current Status
 
-**Milestone 4, Part 1: Backend Authentication & WebSocket Auth** (branch: `feat/milestone-4-auth-alerts`; built on Milestone 3 merge `c8220ac`).
+**Milestone 4, Part 2: Automated Alerts, Offline Detection & Frontend Authentication** (branch: `feat/milestone-4-alerts-frontend`; built on Milestone 4 Part 1 merge `a4ba948`).
 
 Implemented in Milestone 1:
 - FastAPI REST API (`/api/v1`) with standardized JSON error envelope and `X-Request-ID` correlation headers
@@ -40,7 +40,14 @@ Implemented in Milestone 4, Part 1:
 - Development operator context removed as an API authentication fallback (invalid/expired JWTs never fall back)
 - `X-Drone-API-Key` telemetry ingestion authentication preserved unchanged
 
-Not yet implemented (scheduled for Milestone 4 Part 2+ and future milestones): automatic alert generation & offline detector, frontend login/register UI, PX4/MAVLink ingestion, CI/CD, and Terraform/AWS infrastructure.
+Implemented in Milestone 4, Part 2:
+- Alembic migration `0002_active_alert_unique_index` enforcing a partial unique index `uq_alerts_active_drone_type` on `(drone_id, alert_type) WHERE resolved_at IS NULL`
+- In-transaction battery alert rules in `AlertService.evaluate_telemetry_alerts()` invoked by `TelemetryService.ingest_telemetry()`: warning below `25%`, escalation of the same active row to critical below `10%`, resolution on recovery `>=25%`, preserving acknowledgement audit metadata
+- Lifespan-managed, cancellable `asyncio` offline detector (`backend/app/services/offline_detector.py`): sweeps every `5s` in a fresh `AsyncSession` using `FOR UPDATE SKIP LOCKED`, flags non-retired drones with `last_seen_at <= now - 15s`, skips never-seen and retired drones, and resolves offline alerts when telemetry resumes
+- Post-commit `alert.updated` WebSocket events published strictly to the owning operator via `TelemetryBroadcaster` (covering battery transitions, offline detection, recovery, and acknowledgement)
+- Frontend login/register screen, `/api/v1/auth/me` session bootstrap, `credentials: "include"`, in-memory CSRF token (`X-CSRF-Token`, never `localStorage`/`sessionStorage`), logout with WebSocket disposal, `401` session-expiration redirect without reconnect loops, live `alert.updated` reducer updates with deduplication, and active/resolved + severity display in `AlertsPanel`
+
+Not yet implemented (scheduled for future milestones): PX4/MAVLink ingestion, CI/CD, and Terraform/AWS infrastructure.
 
 ## Architecture Overview
 
@@ -293,7 +300,7 @@ JWT_SECRET_KEY=<generate-32-plus-random-chars-distinct-from-pepper>
 CORS_ALLOWED_ORIGINS=http://127.0.0.1:5173,http://localhost:5173
 ```
 
-Note: Frontend login/register UI integration is scheduled for Milestone 4, Part 2; until then, unauthenticated browser sessions receive `401` from the backend API and WebSocket. Never put drone API keys or backend secrets in `frontend/.env` (`VITE_*` variables are bundled into browser code).
+Note: Frontend login/register, `credentials: "include"`, CSRF header handling, logout, and live `alert.updated` streaming are now wired in Milestone 4, Part 2. Never put drone API keys or backend secrets in `frontend/.env` (`VITE_*` variables are bundled into browser code).
 
 ### 2. Install and Run the Frontend
 
