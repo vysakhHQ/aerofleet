@@ -4,7 +4,7 @@ Production-oriented drone fleet telemetry platform.
 
 ## Current Status
 
-**Milestone 1: API and Database** (branch: `feat/milestone-1-api-db`).
+**Milestone 2: Python Five-Drone Simulator** (branch: `feat/milestone-2-simulator`; built on Milestone 1 `main` at `bfedfd7`).
 
 Implemented in Milestone 1:
 - FastAPI REST API (`/api/v1`) with standardized JSON error envelope and `X-Request-ID` correlation headers
@@ -18,7 +18,14 @@ Implemented in Milestone 1:
 - Guarded development-only operator context (disabled by default; blocked in `staging`/`production`; never bypasses telemetry auth)
 - Unit tests and real PostgreSQL integration tests (including Alembic upgrade/downgrade round-trip)
 
-Not yet implemented (scheduled for future milestones): frontend UI, WebSockets, Python simulator, JWT authentication, PX4/MAVLink ingestion, CI/CD, and Terraform/AWS infrastructure.
+Implemented in Milestone 2:
+- Standalone Python `asyncio` simulator (`simulator/`) running exactly five concurrent drone tasks
+- Distinct bounded flight profiles (`orbit`, `figure_eight`, `corridor`, `hover_drift`, `perimeter`) with realistic altitude, heading, speed, battery drain/recharge, GPS, and RF metrics matching the Milestone 1 telemetry schema
+- Shared `httpx.AsyncClient` with explicit timeouts, bounded exponential backoff + jitter on transient errors (`TimeoutException`, `TransportError`, `429`, `5xx`), and fail-fast handling on non-retryable client errors (`400`, `401`, `403`, `404`, `422`)
+- Per-drone fault isolation, cooperative graceful shutdown (Windows + POSIX), redacted API-key logging, and transmission statistics
+- Simulator unit/client/runner test suite using `httpx.MockTransport`
+
+Not yet implemented (scheduled for future milestones): frontend UI, WebSockets, JWT authentication, PX4/MAVLink ingestion, CI/CD, and Terraform/AWS infrastructure.
 
 ## Architecture Overview
 
@@ -160,3 +167,66 @@ pytest
 ```
 
 Set `TEST_DATABASE_URL` in your environment (pointing to `aerofleet_test`) before running `pytest` so PostgreSQL integration and Alembic migration round-trip tests execute.
+
+## Milestone 2: Five-Drone Simulator (`simulator/`)
+
+The simulator is a standalone Python `asyncio` package under `simulator/` that posts validated telemetry for **exactly five** independently provisioned drones to `POST /api/v1/drones/{drone_id}/telemetry` using each drone's `X-Drone-API-Key` header.
+
+### 1. Provision Five Drones (Milestone 1 Dev Operator Context)
+
+With PostgreSQL running, migrations applied (`alembic upgrade head`), and the backend running with `APP_ENV=development`, `ENABLE_DEV_OPERATOR_CONTEXT=true`, and `DEV_OPERATOR_EMAIL` pointing to the seeded operator (`python backend/scripts/seed_dev.py`), provision five drones from PowerShell and write their IDs and one-time API keys **directly** to `simulator/.env` (or save them in your password manager) **without printing plaintext API keys to the terminal**:
+
+```powershell
+# Ensure simulator/.env does not already hold secrets you want to keep.
+Copy-Item simulator\.env.example simulator\.env
+
+$baseUrl = "http://127.0.0.1:8000/api/v1"
+$envLines = Get-Content simulator\.env
+
+for ($i = 1; $i -le 5; $i++) {
+    $body = @{
+        name          = "Atlas-0$i"
+        serial_number = "AF-SIM-000$i"
+        model         = "PX4-X500"
+    } | ConvertTo-Json
+
+    $created = Invoke-RestMethod -Method Post -Uri "$baseUrl/drones" -ContentType "application/json" -Body $body
+    $envLines = $envLines -replace "^SIM_DRONE_${i}_ID=.*$", "SIM_DRONE_${i}_ID=$($created.id)"
+    $envLines = $envLines -replace "^SIM_DRONE_${i}_API_KEY=.*$", "SIM_DRONE_${i}_API_KEY=$($created.api_key)"
+    Write-Output "Provisioned Atlas-0$i (drone_id=$($created.id), prefix=$($created.api_key_prefix))"
+}
+
+Set-Content -Path simulator\.env -Value $envLines -Encoding utf8
+```
+
+> **Important:** Each drone's plaintext `api_key` is returned **once** at creation (or via `POST /api/v1/drones/{drone_id}/rotate-key`). Store it securely when first returned — the backend stores only the HMAC-SHA256 digest and can never return the plaintext again. Never commit `simulator/.env` or paste real keys into source files or chat logs.
+
+### 2. Install Simulator Dependencies
+
+```powershell
+cd simulator
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.lock.txt
+pip install --no-deps -e .
+```
+
+### 3. Configure and Run
+
+Review the non-secret settings in `simulator/.env` (e.g., `SIM_API_BASE_URL`, `SIM_INTERVAL_SECONDS`, `SIM_DURATION_SECONDS`, `SIM_MAX_RETRIES`, `SIM_HOME_LAT`, `SIM_HOME_LON`, `SIM_MAX_RADIUS_M`, optional `SIM_RANDOM_SEED`), then start the simulator:
+
+```powershell
+cd simulator
+.\.venv\Scripts\python.exe -m aerofleet_sim
+```
+
+Set `SIM_DURATION_SECONDS=0` to run continuously; press `Ctrl+C` (or send `SIGTERM` on POSIX) for graceful shutdown and a final per-drone and fleet summary log.
+
+### 4. Simulator Quality Checks
+
+```powershell
+cd simulator
+.\.venv\Scripts\ruff.exe check .
+.\.venv\Scripts\ruff.exe format --check .
+.\.venv\Scripts\pytest.exe -v
+```
