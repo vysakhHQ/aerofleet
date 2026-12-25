@@ -35,6 +35,7 @@ async def test_alembic_upgrade_downgrade_round_trip(alembic_config: Config) -> N
                 "ix_telemetry_drone_received_at",
                 "ix_alerts_drone_created_at",
                 "ix_alerts_active_drone_severity",
+                "uq_alerts_active_drone_type",
             }.issubset(indexes)
 
             col_res = await conn.execute(

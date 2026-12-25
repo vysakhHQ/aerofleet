@@ -5,14 +5,27 @@ import { TelemetrySocketClient } from "../services/telemetrySocket";
 import type { TelemetryResponse } from "../types/api";
 import { createInitialFleetState, fleetReducer } from "./fleetReducer";
 
-export function useFleetTelemetry(config: AppEnvConfig) {
+export interface UseFleetTelemetryOptions {
+  apiClient?: AeroFleetApiClient;
+  enabled?: boolean;
+  onUnauthorized?: () => void;
+}
+
+export function useFleetTelemetry(config: AppEnvConfig, options?: UseFleetTelemetryOptions) {
+  const enabled = options?.enabled ?? true;
+  const onUnauthorized = options?.onUnauthorized;
+  const onUnauthorizedRef = useRef(onUnauthorized);
+  useEffect(() => {
+    onUnauthorizedRef.current = onUnauthorized;
+  }, [onUnauthorized]);
+
   const [state, dispatch] = useReducer(
     fleetReducer,
     config.maxHistoryPoints,
     (limit) => createInitialFleetState(limit),
   );
 
-  const apiClient = useMemo(
+  const internalApiClient = useMemo(
     () =>
       new AeroFleetApiClient({
         baseUrl: config.apiBaseUrl,
@@ -20,13 +33,14 @@ export function useFleetTelemetry(config: AppEnvConfig) {
       }),
     [config.apiBaseUrl, config.apiV1Prefix],
   );
+  const apiClient = options?.apiClient ?? internalApiClient;
 
   const socketRef = useRef<TelemetrySocketClient | null>(null);
   const snapshotAbortRef = useRef<AbortController | null>(null);
   const snapshotInFlightRef = useRef(false);
   const snapshotLoadedRef = useRef(false);
 
-  const loadSnapshot = useCallback(async (): Promise<"ok" | "unauthorized" | "error"> => {
+  const loadSnapshot = useCallback(async (): Promise<"ok" | "unauthorized" | "forbidden" | "error"> => {
     if (snapshotInFlightRef.current) {
       return "ok";
     }
@@ -74,13 +88,19 @@ export function useFleetTelemetry(config: AppEnvConfig) {
       return "ok";
     } catch (error) {
       if (controller.signal.aborted) return "error";
-      const isAuth = error instanceof ApiError && error.isAuthError;
+      const isUnauthorized = error instanceof ApiError && error.isUnauthorized;
+      const isForbidden = error instanceof ApiError && error.isForbidden;
       const message =
         error instanceof ApiError
           ? error.message
           : "Unable to reach the AeroFleet API. Ensure the backend server is running.";
-      dispatch({ type: "SNAPSHOT_ERROR", message, unauthorized: isAuth });
-      return isAuth ? "unauthorized" : "error";
+      if (isUnauthorized) {
+        dispatch({ type: "SNAPSHOT_ERROR", message, unauthorized: true });
+        onUnauthorizedRef.current?.();
+        return "unauthorized";
+      }
+      dispatch({ type: "SNAPSHOT_ERROR", message, unauthorized: isForbidden });
+      return isForbidden ? "forbidden" : "error";
     } finally {
       if (snapshotAbortRef.current === controller) {
         snapshotAbortRef.current = null;
@@ -90,11 +110,22 @@ export function useFleetTelemetry(config: AppEnvConfig) {
   }, [apiClient, config.maxHistoryPoints]);
 
   useEffect(() => {
+    if (!enabled) {
+      snapshotAbortRef.current?.abort();
+      snapshotAbortRef.current = null;
+      snapshotInFlightRef.current = false;
+      snapshotLoadedRef.current = false;
+      socketRef.current?.dispose();
+      socketRef.current = null;
+      dispatch({ type: "RESET_FLEET", nowMs: Date.now() });
+      return;
+    }
+
     let active = true;
 
     void loadSnapshot().then((result) => {
       if (!active) return;
-      if (result === "unauthorized") {
+      if (result === "unauthorized" || result === "forbidden") {
         dispatch({ type: "CONNECTION_CHANGED", state: "unauthorized", attempt: 0 });
         return;
       }
@@ -110,6 +141,12 @@ export function useFleetTelemetry(config: AppEnvConfig) {
             nowMs: Date.now(),
           });
         },
+        onAlert: (event) => {
+          dispatch({
+            type: "ALERT_UPDATED",
+            alert: event.alert,
+          });
+        },
         onStateChange: (wsState, attempt) => {
           dispatch({ type: "CONNECTION_CHANGED", state: wsState, attempt });
         },
@@ -123,7 +160,16 @@ export function useFleetTelemetry(config: AppEnvConfig) {
             await apiClient.listDrones(1, 0);
             return true;
           } catch (err) {
-            if (err instanceof ApiError && err.isAuthError) {
+            if (err instanceof ApiError && err.isUnauthorized) {
+              dispatch({
+                type: "SNAPSHOT_ERROR",
+                message: err.message,
+                unauthorized: true,
+              });
+              onUnauthorizedRef.current?.();
+              return false;
+            }
+            if (err instanceof ApiError && err.isForbidden) {
               dispatch({
                 type: "SNAPSHOT_ERROR",
                 message: err.message,
@@ -152,7 +198,7 @@ export function useFleetTelemetry(config: AppEnvConfig) {
       socketRef.current?.dispose();
       socketRef.current = null;
     };
-  }, [apiClient, config.wsUrl, loadSnapshot]);
+  }, [apiClient, config.wsUrl, enabled, loadSnapshot]);
 
   const selectDrone = useCallback((droneId: string | null) => {
     dispatch({ type: "DRONE_SELECTED", droneId });
@@ -164,15 +210,23 @@ export function useFleetTelemetry(config: AppEnvConfig) {
 
   const acknowledgeAlert = useCallback(
     async (alertId: string) => {
-      const updated = await apiClient.acknowledgeAlert(alertId);
-      dispatch({ type: "ALERT_UPDATED", alert: updated });
+      try {
+        const updated = await apiClient.acknowledgeAlert(alertId);
+        dispatch({ type: "ALERT_UPDATED", alert: updated });
+      } catch (error) {
+        if (error instanceof ApiError && error.isUnauthorized) {
+          onUnauthorizedRef.current?.();
+        }
+        throw error;
+      }
     },
     [apiClient],
   );
 
   const refresh = useCallback(() => {
+    if (!enabled) return;
     void loadSnapshot();
-  }, [loadSnapshot]);
+  }, [enabled, loadSnapshot]);
 
   return {
     state,

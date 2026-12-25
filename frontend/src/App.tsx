@@ -1,5 +1,6 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { AlertsPanel } from "./components/AlertsPanel";
+import { AuthScreen } from "./components/AuthScreen";
 import { DroneDetailPanel } from "./components/DroneDetailPanel";
 import { DroneList } from "./components/DroneList";
 import { FleetMap } from "./components/FleetMap";
@@ -7,16 +8,104 @@ import { StatusBanner } from "./components/StatusBanner";
 import { TelemetryCharts } from "./components/TelemetryCharts";
 import { TopBar } from "./components/TopBar";
 import { loadEnvConfig } from "./config/env";
+import { AeroFleetApiClient, ApiError } from "./services/apiClient";
 import { selectFilteredDrones, selectFleetSummary } from "./state/fleetSelectors";
 import { useFleetTelemetry } from "./state/useFleetTelemetry";
+import type { UserResponse } from "./types/api";
 
 type BottomTab = "charts" | "alerts";
+type AuthStatus = "checking" | "authenticated" | "unauthenticated";
 
 export default function App() {
   const config = useMemo(() => loadEnvConfig(), []);
-  const { state, selectDrone, setSearchQuery, acknowledgeAlert, refresh } =
-    useFleetTelemetry(config);
+  const apiClient = useMemo(
+    () =>
+      new AeroFleetApiClient({
+        baseUrl: config.apiBaseUrl,
+        apiV1Prefix: config.apiV1Prefix,
+      }),
+    [config.apiBaseUrl, config.apiV1Prefix],
+  );
+
+  const [authStatus, setAuthStatus] = useState<AuthStatus>("checking");
+  const [user, setUser] = useState<UserResponse | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [bottomTab, setBottomTab] = useState<BottomTab>("charts");
+
+  const handleUnauthorized = useCallback(() => {
+    apiClient.setCsrfToken(null);
+    setUser(null);
+    setAuthNotice("Your session has expired. Please sign in again.");
+    setAuthStatus("unauthenticated");
+  }, [apiClient]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    apiClient
+      .getMe(controller.signal)
+      .then((auth) => {
+        if (controller.signal.aborted) return;
+        setUser(auth.user);
+        setAuthNotice(null);
+        setAuthStatus("authenticated");
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        apiClient.setCsrfToken(null);
+        setUser(null);
+        if (!(error instanceof ApiError && error.isUnauthorized)) {
+          setAuthNotice("Unable to verify an existing session. Sign in once the API is reachable.");
+        }
+        setAuthStatus("unauthenticated");
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [apiClient]);
+
+  const handleLogin = useCallback(
+    async (email: string, password: string) => {
+      const auth = await apiClient.login(email, password);
+      setUser(auth.user);
+      setAuthNotice(null);
+      setAuthStatus("authenticated");
+    },
+    [apiClient],
+  );
+
+  const handleRegister = useCallback(
+    async (email: string, fullName: string, password: string) => {
+      const auth = await apiClient.register(email, fullName, password);
+      setUser(auth.user);
+      setAuthNotice(null);
+      setAuthStatus("authenticated");
+    },
+    [apiClient],
+  );
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await apiClient.logout();
+    } catch {
+      // Clear local session state even if the network request fails.
+    } finally {
+      apiClient.setCsrfToken(null);
+      setUser(null);
+      setAuthNotice(null);
+      setAuthStatus("unauthenticated");
+    }
+  }, [apiClient]);
+
+  const isAuthenticated = authStatus === "authenticated" && user !== null;
+  const { state, selectDrone, setSearchQuery, acknowledgeAlert, refresh } = useFleetTelemetry(
+    config,
+    {
+      apiClient,
+      enabled: isAuthenticated,
+      onUnauthorized: handleUnauthorized,
+    },
+  );
 
   const summary = useMemo(() => selectFleetSummary(state, config), [state, config]);
   const filteredDrones = useMemo(() => selectFilteredDrones(state), [state]);
@@ -29,13 +118,29 @@ export default function App() {
   const selectedTelemetry = selectedDrone ? state.latestTelemetry[selectedDrone.id] : undefined;
   const selectedHistory = selectedDrone ? state.history[selectedDrone.id] ?? [] : [];
 
+  if (authStatus === "checking") {
+    return (
+      <div className="flex h-screen items-center justify-center bg-[#0b0f14] text-xs text-slate-400">
+        Verifying AeroFleet session...
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
+    return (
+      <AuthScreen notice={authNotice} onLogin={handleLogin} onRegister={handleRegister} />
+    );
+  }
+
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[#0b0f14] text-slate-100">
       <TopBar
         summary={summary}
         connectionState={state.connectionState}
         reconnectAttempt={state.reconnectAttempt}
+        user={user}
         onRefresh={refresh}
+        onLogout={() => void handleLogout()}
       />
 
       <StatusBanner

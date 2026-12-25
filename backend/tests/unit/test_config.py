@@ -111,6 +111,30 @@ def test_rejects_duplicate_cookie_names_and_bad_ws_interval() -> None:
             )
 
 
+def test_alert_and_offline_defaults_and_threshold_order() -> None:
+    cfg = Settings(
+        _env_file=None,
+        database_url=VALID_DB,
+        api_key_pepper=VALID_PEPPER,
+        jwt_secret_key=VALID_JWT_SECRET,
+    )
+    assert cfg.alert_low_battery_pct == 25.0
+    assert cfg.alert_critical_battery_pct == 10.0
+    assert cfg.offline_after_seconds == 15.0
+    assert cfg.offline_check_interval_seconds == 5.0
+    assert cfg.enable_offline_detector is True
+
+    with pytest.raises(ValidationError, match="ALERT_CRITICAL_BATTERY_PCT"):
+        Settings(
+            _env_file=None,
+            database_url=VALID_DB,
+            api_key_pepper=VALID_PEPPER,
+            jwt_secret_key=VALID_JWT_SECRET,
+            alert_low_battery_pct=20.0,
+            alert_critical_battery_pct=20.0,
+        )
+
+
 def test_rejects_invalid_jwt_algorithm_and_expiry_bounds() -> None:
     with pytest.raises(ValidationError):
         Settings(

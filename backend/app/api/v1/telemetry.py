@@ -37,6 +37,8 @@ async def ingest_telemetry(
         session,
         max_future_skew_seconds=settings.telemetry_max_future_skew_seconds,
         broadcaster=broadcaster,
+        low_battery_pct=settings.alert_low_battery_pct,
+        critical_battery_pct=settings.alert_critical_battery_pct,
     )
     record = await service.ingest_telemetry(
         path_drone_id=drone_id,

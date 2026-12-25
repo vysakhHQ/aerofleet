@@ -1,9 +1,10 @@
 """FastAPI application entrypoint and factory."""
 
+import asyncio
 import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,7 +14,8 @@ from app.core.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.realtime import TelemetryBroadcaster
-from app.db.session import dispose_engine
+from app.db.session import create_engine_from_settings, create_session_factory, dispose_engine
+from app.services.offline_detector import offline_detector_loop
 
 _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
@@ -21,9 +23,39 @@ _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Manage application startup and clean shutdown resources."""
-    yield
-    await app.state.broadcaster.close_all()
-    await dispose_engine()
+    settings: Settings = app.state.settings
+    stop_event = asyncio.Event()
+    detector_engine = None
+    detector_task: asyncio.Task[None] | None = None
+
+    if settings.enable_offline_detector:
+        detector_engine = create_engine_from_settings(settings)
+        session_factory = create_session_factory(detector_engine)
+        detector_task = asyncio.create_task(
+            offline_detector_loop(
+                session_factory,
+                app.state.broadcaster,
+                stop_event,
+                check_interval_seconds=settings.offline_check_interval_seconds,
+                offline_after_seconds=settings.offline_after_seconds,
+            ),
+            name="aerofleet-offline-detector",
+        )
+    app.state.offline_detector_stop = stop_event
+    app.state.offline_detector_task = detector_task
+
+    try:
+        yield
+    finally:
+        stop_event.set()
+        if detector_task is not None:
+            detector_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await detector_task
+        await app.state.broadcaster.close_all()
+        if detector_engine is not None:
+            await detector_engine.dispose()
+        await dispose_engine()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:

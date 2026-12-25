@@ -16,6 +16,7 @@ from app.models.telemetry import Telemetry
 from app.repositories.drone_repo import DroneRepository
 from app.repositories.telemetry_repo import TelemetryRepository
 from app.schemas.telemetry import TelemetryIngestRequest
+from app.services.alert_service import AlertService
 
 
 class TelemetryService:
@@ -26,12 +27,16 @@ class TelemetryService:
         session: AsyncSession,
         max_future_skew_seconds: int = 300,
         broadcaster: TelemetryBroadcaster | None = None,
+        low_battery_pct: float = 25.0,
+        critical_battery_pct: float = 10.0,
     ) -> None:
         self._session = session
         self._drone_repo = DroneRepository(session)
         self._telemetry_repo = TelemetryRepository(session)
         self._max_future_skew = timedelta(seconds=max_future_skew_seconds)
         self._broadcaster = broadcaster
+        self._low_battery_pct = low_battery_pct
+        self._critical_battery_pct = critical_battery_pct
 
     async def ingest_telemetry(
         self,
@@ -71,9 +76,17 @@ class TelemetryService:
         )
         saved = await self._telemetry_repo.add(record)
         await self._drone_repo.touch_last_seen(authenticated_drone, saved.received_at)
+        changed_alerts = await AlertService(self._session).evaluate_telemetry_alerts(
+            authenticated_drone,
+            saved,
+            low_battery_pct=self._low_battery_pct,
+            critical_battery_pct=self._critical_battery_pct,
+        )
         await self._session.commit()
         if self._broadcaster is not None:
             await self._broadcaster.publish_telemetry(authenticated_drone.owner_id, saved)
+            for alert in changed_alerts:
+                await self._broadcaster.publish_alert(authenticated_drone.owner_id, alert)
         return saved
 
     async def list_telemetry(

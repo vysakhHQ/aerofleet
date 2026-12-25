@@ -63,6 +63,13 @@ class Settings(BaseSettings):
     telemetry_max_future_skew_seconds: int = Field(default=300, ge=0, le=86_400)
     ws_revalidation_interval_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
 
+    # Automated alert thresholds and offline detector lifecycle configuration.
+    alert_low_battery_pct: float = Field(default=25.0, gt=0.0, le=100.0)
+    alert_critical_battery_pct: float = Field(default=10.0, ge=0.0, lt=100.0)
+    offline_after_seconds: float = Field(default=15.0, gt=0.0, le=3600.0)
+    offline_check_interval_seconds: float = Field(default=5.0, gt=0.0, le=300.0)
+    enable_offline_detector: bool = True
+
     # Explicit browser origins allowed for CORS, CSRF Origin checks, and WebSocket upgrades.
     cors_allowed_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
 
@@ -200,6 +207,9 @@ class Settings(BaseSettings):
 
         if self.auth_cookie_name == self.csrf_cookie_name:
             raise ValueError("AUTH_COOKIE_NAME and CSRF_COOKIE_NAME must be distinct.")
+
+        if self.alert_critical_battery_pct >= self.alert_low_battery_pct:
+            raise ValueError("ALERT_CRITICAL_BATTERY_PCT must be less than ALERT_LOW_BATTERY_PCT.")
 
         if self.app_env in {"production", "staging"}:
             if "CHANGE_ME" in pepper.upper():

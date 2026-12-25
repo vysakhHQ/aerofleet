@@ -166,4 +166,61 @@ describe("fleetReducer", () => {
     });
     expect(next).toBe(state);
   });
+
+  it("handles ALERT_UPDATED upsert, escalation, deduplication, foreign isolation, and RESET_FLEET", () => {
+    const drone = makeDrone("d1", "Atlas-01");
+    const warning = {
+      id: "a1",
+      drone_id: "d1",
+      telemetry_id: 1,
+      alert_type: "low_battery",
+      severity: "warning" as const,
+      message: "Battery low",
+      acknowledged: false,
+      acknowledged_by: null,
+      acknowledged_at: null,
+      created_at: "2026-12-25T07:00:01Z",
+      resolved_at: null,
+    };
+    const newerOffline = {
+      ...warning,
+      id: "a2",
+      alert_type: "offline",
+      created_at: "2026-12-25T07:00:10Z",
+      message: "Drone offline",
+    };
+
+    let state = fleetReducer(createInitialFleetState(10, 0), {
+      type: "SNAPSHOT_LOADED",
+      drones: [drone],
+      historyByDrone: {},
+      alerts: [warning, warning], // duplicate in snapshot
+      nowMs: 1000,
+    });
+    expect(state.alerts).toHaveLength(1);
+
+    state = fleetReducer(state, { type: "ALERT_UPDATED", alert: newerOffline });
+    expect(state.alerts.map((a) => a.id)).toEqual(["a2", "a1"]);
+
+    const escalated = {
+      ...warning,
+      severity: "critical" as const,
+      message: "Battery critical",
+      resolved_at: "2026-12-25T07:00:20Z",
+    };
+    state = fleetReducer(state, { type: "ALERT_UPDATED", alert: escalated });
+    expect(state.alerts).toHaveLength(2);
+    expect(state.alerts.find((a) => a.id === "a1")?.severity).toBe("critical");
+    expect(state.alerts.find((a) => a.id === "a1")?.resolved_at).toBe("2026-12-25T07:00:20Z");
+
+    // Foreign drone alert ignored
+    const foreign = { ...warning, id: "a-foreign", drone_id: "foreign-drone" };
+    expect(fleetReducer(state, { type: "ALERT_UPDATED", alert: foreign })).toBe(state);
+
+    // RESET_FLEET wipes all state cleanly on logout
+    const reset = fleetReducer(state, { type: "RESET_FLEET", nowMs: 5000 });
+    expect(reset.droneOrder).toEqual([]);
+    expect(reset.alerts).toEqual([]);
+    expect(reset.selectedDroneId).toBeNull();
+  });
 });

@@ -1,12 +1,14 @@
 import type { FleetSummaryMetrics } from "../state/fleetSelectors";
-import type { ConnectionState } from "../types/api";
+import type { ConnectionState, UserResponse } from "../types/api";
 import { connectionBadgeMeta, formatNumber, formatUtcTime } from "../utils/format";
 
 interface TopBarProps {
   summary: FleetSummaryMetrics;
   connectionState: ConnectionState;
   reconnectAttempt: number;
+  user: UserResponse;
   onRefresh: () => void;
+  onLogout: () => void;
 }
 
 interface KpiProps {
@@ -26,7 +28,14 @@ function KpiItem({ label, value, accent = "text-slate-100" }: KpiProps) {
   );
 }
 
-export function TopBar({ summary, connectionState, reconnectAttempt, onRefresh }: TopBarProps) {
+export function TopBar({
+  summary,
+  connectionState,
+  reconnectAttempt,
+  user,
+  onRefresh,
+  onLogout,
+}: TopBarProps) {
   const ws = connectionBadgeMeta(connectionState, reconnectAttempt);
 
   return (
@@ -101,6 +110,22 @@ export function TopBar({ summary, connectionState, reconnectAttempt, onRefresh }
         >
           Refresh
         </button>
+
+        <div className="ml-3 flex items-center gap-2 border-l border-[#1e293b] pl-3">
+          <div className="flex flex-col text-right leading-tight">
+            <span className="text-[11px] font-medium text-slate-200">{user.full_name}</span>
+            <span className="font-mono text-[10px] text-slate-400">
+              {user.email} · <span className="uppercase">{user.role}</span>
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onLogout}
+            className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-300 transition-colors hover:border-rose-500/50 hover:bg-rose-950/40 hover:text-rose-200"
+          >
+            Sign out
+          </button>
+        </div>
       </div>
     </header>
   );
