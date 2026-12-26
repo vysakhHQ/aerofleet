@@ -4,7 +4,7 @@ Production-oriented drone fleet telemetry platform.
 
 ## Current Status
 
-**Milestone 4, Part 2: Automated Alerts, Offline Detection & Frontend Authentication** (branch: `feat/milestone-4-alerts-frontend`; built on Milestone 4 Part 1 merge `a4ba948`).
+**Milestone 5: Tests & Docker** (branch: `feat/milestone-5-docker`; built on Milestone 4 merge `fc5b037`).
 
 Implemented in Milestone 1:
 - FastAPI REST API (`/api/v1`) with standardized JSON error envelope and `X-Request-ID` correlation headers
@@ -47,7 +47,14 @@ Implemented in Milestone 4, Part 2:
 - Post-commit `alert.updated` WebSocket events published strictly to the owning operator via `TelemetryBroadcaster` (covering battery transitions, offline detection, recovery, and acknowledgement)
 - Frontend login/register screen, `/api/v1/auth/me` session bootstrap, `credentials: "include"`, in-memory CSRF token (`X-CSRF-Token`, never `localStorage`/`sessionStorage`), logout with WebSocket disposal, `401` session-expiration redirect without reconnect loops, live `alert.updated` reducer updates with deduplication, and active/resolved + severity display in `AlertsPanel`
 
-Not yet implemented (scheduled for future milestones): PX4/MAVLink ingestion, CI/CD, and Terraform/AWS infrastructure.
+Implemented in Milestone 5:
+- Multi-stage non-root backend image (`backend/Dockerfile`, `python:3.13-slim`, `uid=10001`, `--workers 1` matching in-process broadcaster/offline detector)
+- Multi-stage frontend image (`frontend/Dockerfile`, `node:24-alpine` dev target + `nginxinc/nginx-unprivileged:1.27-alpine` prod target serving built SPA and proxying `/api/` + `/api/v1/ws/`)
+- Production-safe base `docker-compose.yml` (`db` Postgres 17 with named volume and NO public port, one-shot `migrate` running `alembic upgrade head` before `backend`, healthchecks on every service)
+- `docker-compose.dev.yml` (loopback-only ports `5432`, `8000`, `5173`, hot reload, `AUTH_COOKIE_SECURE=false`) and `docker-compose.prod.yml` (`restart: always`, `read_only: true`, `tmpfs`, `no-new-privileges:true`, `AUTH_COOKIE_SECURE=true`, required `CORS_ALLOWED_ORIGINS`, zero DB/backend public ports)
+- Root, backend, and frontend `.dockerignore` files plus separate `.env.example` (dev) and `.env.prod.example` (prod) templates
+
+Not yet implemented (scheduled for future milestones): PX4/MAVLink ingestion (Milestone 6), CI/CD GitHub Actions (Milestone 7), and Terraform/AWS deployment (Milestone 8).
 
 ## Architecture Overview
 
@@ -355,3 +362,79 @@ npm run build
 ```
 
 > **Single-worker scope:** `TelemetryBroadcaster` is in-process memory only. Multi-worker deployments require a shared pub/sub broker in a later milestone.
+
+## Milestone 5: Docker Setup
+
+### Prerequisites
+- Docker Engine 24+ (or Docker Desktop) with Docker Compose v2/v5 (`docker compose`)
+
+### Architecture
+- **`db` (`postgres:17-alpine`)**: Persistent named volume `postgres_data`; healthcheck via `pg_isready`. **Not exposed on any host port** in `docker-compose.yml` / `docker-compose.prod.yml` (loopback-only `127.0.0.1:5432` in `docker-compose.dev.yml`).
+- **`migrate` (`backend/Dockerfile`, `target: runtime`)**: One-shot container (`restart: "no"`) that waits for `db` healthy and runs `alembic upgrade head`. `backend` waits for `service_completed_successfully`.
+- **`backend` (`backend/Dockerfile`, `target: runtime`)**: FastAPI + Uvicorn (`--workers 1`, non-root `uid=10001`), healthchecked at `/api/v1/health/ready`, `stop_grace_period: 15s`.
+- **`frontend`**:
+  - Dev (`target: dev`, `node:24-alpine`): Vite dev server on `127.0.0.1:5173` proxying `/api` (HTTP + WebSocket) to `http://backend:8000`.
+  - Prod (`target: prod`, `nginxinc/nginx-unprivileged:1.27-alpine`): Serves built SPA on port `8080` (bound to `127.0.0.1:8080` by default behind an HTTPS reverse proxy), proxies `/api/` and `/api/v1/ws/` to `backend:8000` (preserving `Host:port` and `Origin`), exposes `/healthz`, and adds security headers.
+
+### Environment Configuration
+- **Development:** Copy `.env.example` to `.env` and replace all `CHANGE_ME_*` placeholders.
+- **Production:** Copy `.env.prod.example` to `.env.prod` and replace every `CHANGE_ME_*` placeholder with strong, distinct secrets (`>=32` non-whitespace chars for `API_KEY_PEPPER` and `JWT_SECRET_KEY`). Use a **URL-safe** `POSTGRES_PASSWORD` (e.g., `python -c "import secrets; print(secrets.token_urlsafe(24))"`) because Compose interpolates it into `DATABASE_URL`.
+- Never commit `.env`, `.env.prod`, keys, or certificates (all excluded by `.gitignore` and `.dockerignore`). Never put secrets in `VITE_*` variables.
+
+### Development Stack
+```powershell
+Copy-Item .env.example .env
+# Edit .env and replace all CHANGE_ME_* values first.
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build -d
+```
+- Frontend: `http://127.0.0.1:5173` (non-`Secure` `HttpOnly` cookies for local HTTP)
+- Backend API/Docs: `http://127.0.0.1:8000/docs`
+- PostgreSQL (host tools): `127.0.0.1:5432`
+
+### Production Stack (behind HTTPS TLS proxy)
+```powershell
+Copy-Item .env.prod.example .env.prod
+# Edit .env.prod with strong secrets and your real HTTPS CORS_ALLOWED_ORIGINS.
+docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+```
+- Runs `backend` and `frontend` with `read_only: true`, `tmpfs`, `no-new-privileges:true`, `restart: always`, and `AUTH_COOKIE_SECURE=true`.
+- Only `frontend` (`${FRONTEND_BIND:-127.0.0.1}:${FRONTEND_PORT:-8080}`) is published; terminate HTTPS in front of it.
+
+### Migrations
+- Automatic on startup via the one-shot `migrate` service (`alembic upgrade head`).
+- Run or verify manually:
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.dev.yml run --rm migrate alembic current
+docker compose -f docker-compose.yml -f docker-compose.dev.yml run --rm migrate alembic check
+```
+
+### Tests (against Compose DB or local tooling)
+```powershell
+# Backend tests (with dev stack db running on 127.0.0.1:5432 and aerofleet_test created)
+cd backend
+$env:TEST_DATABASE_URL = "postgresql+asyncpg://aerofleet:<YOUR_DEV_DB_PASSWORD>@127.0.0.1:5432/aerofleet_test"
+.\.venv\Scripts\pytest.exe
+
+# Frontend checks
+cd frontend
+npm run lint
+npx tsc -b --noEmit
+npm test -- --run
+npm run build
+```
+
+### Logs & Stopping Containers
+```powershell
+# Follow logs for all services (or append e.g. backend / migrate / frontend)
+docker compose -f docker-compose.yml -f docker-compose.dev.yml logs -f
+
+# Stop and remove containers (preserves postgres_data volume)
+docker compose -f docker-compose.yml -f docker-compose.dev.yml down
+```
+
+### Resetting the Development Database
+> **Warning — Destructive:** Adding `-v` permanently deletes the `postgres_data` volume and **all** users, drones, telemetry, and alerts stored in the development database.
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.dev.yml down -v
+```

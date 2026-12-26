@@ -1,0 +1,13 @@
+# Exclude host dependencies, build artifacts, and secrets from frontend image builds
+node_modules/
+dist/
+coverage/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.log
+*.tmp
+src/test/
