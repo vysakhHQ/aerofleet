@@ -4,7 +4,7 @@ Production-oriented drone fleet telemetry platform.
 
 ## Current Status
 
-**Milestone 5: Tests & Docker** (branch: `feat/milestone-5-docker`; built on Milestone 4 merge `fc5b037`).
+**Milestone 6: PX4 SITL + MAVLink Integration** (branch: `feat/milestone-6-px4-mavlink`; built on Milestone 5 merge `7d19c0d`).
 
 Implemented in Milestone 1:
 - FastAPI REST API (`/api/v1`) with standardized JSON error envelope and `X-Request-ID` correlation headers
@@ -54,7 +54,14 @@ Implemented in Milestone 5:
 - `docker-compose.dev.yml` (loopback-only ports `5432`, `8000`, `5173`, hot reload, `AUTH_COOKIE_SECURE=false`) and `docker-compose.prod.yml` (`restart: always`, `read_only: true`, `tmpfs`, `no-new-privileges:true`, `AUTH_COOKIE_SECURE=true`, required `CORS_ALLOWED_ORIGINS`, zero DB/backend public ports)
 - Root, backend, and frontend `.dockerignore` files plus separate `.env.example` (dev) and `.env.prod.example` (prod) templates
 
-Not yet implemented (scheduled for future milestones): PX4/MAVLink ingestion (Milestone 6), CI/CD GitHub Actions (Milestone 7), and Terraform/AWS deployment (Milestone 8).
+Implemented in Milestone 6:
+- Standalone `px4/` MAVLink bridge (`px4/config.py`, `px4/mavlink_bridge.py`, `px4/pyproject.toml`, `px4/requirements.lock.txt`, `px4/.env.example`) using `pymavlink==2.4.50` inside its own isolated virtual environment (`px4/.venv`)
+- Concurrent receiver and publisher `asyncio` tasks: continuously drains MAVLink frames without blocking on HTTP timeouts or retry backoff, with thread-safe shutdown waiting for active `recv_match()` work before closing the link
+- Maps `HEARTBEAT` (updated `px4_custom_mode.h` main/POSCTL/AUTO modes and autopilot component ID check), `GLOBAL_POSITION_INT`, `GPS_RAW_INT`, `SYS_STATUS`, `BATTERY_STATUS` (including `voltages_ext` for >10S packs), and `VFR_HUD` directly into AeroFleet's `TelemetryIngestRequest` schema without fabricating missing/stale GPS, voltage, or battery values
+- Authenticates strictly via `X-Drone-API-Key`, honors capped `Retry-After`, halts cleanly after consecutive `401`/`403` failures, skips duplicate and out-of-order `time_boot_ms` samples (while handling reboot and `uint32` wraparound), and masks secrets in logs
+- Deterministic unit and regression tests (27 passing) plus verified live integration: real PX4 SITL → Windows MAVLink bridge → FastAPI → PostgreSQL → authenticated WebSocket (43/43 `HTTP 201` submissions, 43 persisted rows, live `telemetry.updated` events, automatic `offline` alert; armed flight, missions, concurrent five-drone simulation, and visual browser sign-in were **not** tested — see Milestone 6 section below)
+
+Not yet implemented (scheduled for future milestones): CI/CD GitHub Actions (Milestone 7) and Terraform/AWS deployment (Milestone 8).
 
 ## Architecture Overview
 
@@ -438,3 +445,117 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml down
 ```powershell
 docker compose -f docker-compose.yml -f docker-compose.dev.yml down -v
 ```
+
+## Milestone 6: PX4 SITL + MAVLink Integration (`px4/`)
+
+The bridge in `px4/` connects **one** PX4 SITL vehicle over MAVLink (`pymavlink==2.4.50`) and forwards validated telemetry to `POST /api/v1/drones/{drone_id}/telemetry` using that drone's `X-Drone-API-Key`. It never fabricates missing GPS coordinates, battery percentages, or RSSI dBm values.
+
+### Prerequisites (Windows 11 + WSL2 Ubuntu)
+- **Recommended WSL2 distro for PX4 SITL:** Use **Ubuntu 24.04 LTS** under WSL2 (for example, `wsl --install -d Ubuntu-24.04`). PX4's `Tools/setup/ubuntu.sh` officially targets active LTS releases (Ubuntu 22.04 / 24.04); do **not** assume Ubuntu 26.04 is supported yet by PX4's toolchain or Gazebo packages.
+- **AeroFleet backend/dashboard side:** Windows host (or Docker Compose dev stack in `docker-compose.dev.yml`, which binds the backend strictly to loopback `127.0.0.1:8000`).
+- **PX4 SITL side:** Runs **inside WSL2 Ubuntu** (not pre-installed by this repo):
+  1. Open your WSL2 Ubuntu 24.04 distro (`wsl -d Ubuntu-24.04`).
+  2. Install PX4 build prerequisites and clone `PX4-Autopilot`:
+     ```bash
+     sudo apt-get update
+     git clone https://github.com/PX4/PX4-Autopilot.git --recursive ~/PX4-Autopilot
+     bash ~/PX4-Autopilot/Tools/setup/ubuntu.sh
+     ```
+  3. Build and launch one simulated quadrotor (headless avoids WSLg GPU setup):
+     ```bash
+     cd ~/PX4-Autopilot
+     HEADLESS=1 make px4_sitl gz_x500
+     ```
+- **Where to run the MAVLink bridge and WSL2 networking:**
+  - PX4 SITL emits offboard MAVLink UDP traffic to `127.0.0.1:14540` inside WSL2.
+  - **Default WSL2 NAT limitation:** Under default NAT networking, WSL2 has its own virtual network interface, so (a) PX4's default `127.0.0.1:14540` output stays inside WSL2 and does not reach Windows on loopback, and (b) a bridge running *inside* WSL2 **cannot** directly reach a Windows dev backend bound only to `127.0.0.1:8000` (`docker-compose.dev.yml`).
+  - **Option A — Default WSL2 NAT with dynamic gateway redirect (verified; no `.wslconfig` or `wsl --shutdown` needed):**
+    Keep existing WSL2 NAT networking and running Docker containers untouched. Run PX4 SITL inside WSL2 (`Ubuntu-24.04`) and run `px4/mavlink_bridge.py` on **Windows** (`px4\.venv`, `PX4_MAVLINK_URL=udpin:0.0.0.0:14540`, `PX4_API_BASE_URL=http://127.0.0.1:8000`).
+    1. Discover the current Windows WSL host gateway IP dynamically inside WSL2 (never hardcode it, as it may change after a reboot or WSL restart):
+       ```bash
+       ip route show default | awk '{print $3; exit}'
+       ```
+    2. At the PX4 shell (`pxh>`), replace `<WIN_GATEWAY_IP>` with the address printed above and redirect the onboard MAVLink stream:
+       ```sh
+       mavlink stop -u 14580
+       mavlink start -x -u 14580 -r 4000000 -f -m onboard -o 14540 -t <WIN_GATEWAY_IP>
+       ```
+    Note: Allow UDP `14540` in Windows Firewall if prompted or if your active network profile does not already allow the Python executable.
+  - **Option B — Mirrored networking (Windows 11 alternative):** Add the following to `%USERPROFILE%\.wslconfig`, then run `wsl --shutdown` in PowerShell to apply it *(note: this stops all running WSL2 distros and Docker Desktop containers)*:
+    ```ini
+    [wsl2]
+    networkingMode=mirrored
+    ```
+    With mirrored networking active, WSL2 and Windows share loopback: run PX4 SITL inside WSL2 and run `px4/mavlink_bridge.py` either on **Windows** (`PX4_MAVLINK_URL=udpin:0.0.0.0:14540`, `PX4_API_BASE_URL=http://127.0.0.1:8000`) or inside **WSL2** with the same URLs. Allow UDP `14540` through Windows Firewall if prompted.
+  - **Option C — Keep NAT networking with bridge inside WSL2:** Run `px4/mavlink_bridge.py` **inside WSL2** (receiving PX4's `127.0.0.1:14540` directly), expose the backend on a host-reachable interface instead of `127.0.0.1:8000` (restricted by Windows Firewall to the WSL2 subnet `vEthernet (WSL)` — never expose port `8000` publicly), and set `PX4_API_BASE_URL` in `px4/.env` inside WSL2 to `http://<windows-wsl-gateway-ip>:8000`.
+- **Altitude datum note:** `PX4_USE_RELATIVE_ALTITUDE` defaults to `false` (uses MAVLink `GLOBAL_POSITION_INT.alt`, **MSL** meters above mean sea level, the standard aviation datum). AeroFleet's five-drone simulator emits **AGL** (`0–95 m`). Both fit `TelemetryIngestRequest` (`[-500, 20000]`), so set `PX4_USE_RELATIVE_ALTITUDE=true` in `px4/.env` if you want the PX4 drone's dashboard altitude chart to compare visually against the simulated drones (altitude relative to takeoff/home).
+
+### 1. Register One PX4 Drone & Configure `px4/.env`
+
+Start PostgreSQL and the AeroFleet development stack, sign in as an operator, and register a drone (writing its ID and one-time API key directly to `px4/.env` without printing the plaintext key):
+
+```powershell
+Copy-Item px4\.env.example px4\.env
+
+$baseUrl = "http://127.0.0.1:8000/api/v1"
+$session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+$email = Read-Host "Operator email"
+$password = Read-Host "Operator password" -AsSecureString
+$plainPassword = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
+    [Runtime.InteropServices.Marshal]::SecureStringToBSTR($password)
+)
+$auth = Invoke-RestMethod -Method Post -Uri "$baseUrl/auth/login" -ContentType "application/json" `
+    -Body (@{ email = $email; password = $plainPassword } | ConvertTo-Json) -WebSession $session
+$plainPassword = $null
+
+$created = Invoke-RestMethod -Method Post -Uri "$baseUrl/drones" -ContentType "application/json" `
+    -Headers @{ "X-CSRF-Token" = $auth.csrf_token } -WebSession $session `
+    -Body (@{ name = "PX4-SITL-01"; serial_number = "AF-PX4-0001"; model = "gz_x500" } | ConvertTo-Json)
+
+$lines = Get-Content px4\.env
+$lines = $lines -replace "^PX4_DRONE_ID=.*$", "PX4_DRONE_ID=$($created.id)"
+$lines = $lines -replace "^PX4_DRONE_API_KEY=.*$", "PX4_DRONE_API_KEY=$($created.api_key)"
+Set-Content -Path px4\.env -Value $lines -Encoding utf8
+Write-Output "Provisioned PX4-SITL-01 (drone_id=$($created.id), prefix=$($created.api_key_prefix))"
+```
+
+### 2. Install & Run the Bridge
+
+Always install the bridge into its **own standalone virtual environment** (`px4/.venv`) so its top-level `config` and `mavlink_bridge` modules stay isolated from `backend/` and `simulator/`. `px4/config.py` loads `px4/.env` relative to its own directory regardless of your current working directory.
+
+```powershell
+cd px4
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.lock.txt
+pip install --no-deps -e .
+python -m mavlink_bridge
+```
+
+Press `Ctrl+C` for graceful shutdown and final bridge statistics.
+
+**Verification scope (disarmed SITL only — does not imply flight readiness):**
+- End-to-end live integration has been successfully verified along the path **real PX4 SITL (`gz_x500`, headless) → Windows MAVLink bridge (`px4/.venv`, Python 3.13) → FastAPI → PostgreSQL 17 → authenticated WebSocket (`/api/v1/ws/telemetry`)**.
+- Observed results (with WSL2 NAT Option A above): `43`/`43` successful `HTTP 201 Created` telemetry submissions, `43` persisted PostgreSQL rows (real Zurich SITL coordinates, MSL altitude, heading, speed, battery percentage/voltage, `AUTO_LOITER`, `armed=false`, `3D_FIX`, `gps_satellites=10`, `signal_strength_dbm=NULL`, distinct `recorded_at` vs `received_at`), live authenticated WebSocket `telemetry.updated` events (`HTTP 101 Switching Protocols`), and automatic `offline` warning alert creation after PX4 stopped (`OFFLINE_AFTER_SECONDS=15`).
+- **Not tested:** armed flight, takeoff or mission execution, concurrent five-drone simulator execution, and visual browser sign-in/rendering.
+
+### 3. Verify Telemetry & Field Mapping
+- Confirm logs report `MAVLink socket opened`, followed by periodic telemetry sends (no `af_...` API key values are logged).
+- Open the AeroFleet dashboard (`http://127.0.0.1:5173` in dev or `http://127.0.0.1:8080` in Docker prod) and verify `PX4-SITL-01` transitions to Online / Active Flight and updates live.
+- **Mapping notes:** `alt` (MSL, default) or `relative_alt` (when `PX4_USE_RELATIVE_ALTITUDE=true`) → `altitude_m`; `-vz / 100` (NED → upward) → `vertical_speed_mps`; `hdg / 100 % 360` (`0 <= hdg < 36000`; `65535` clears stale heading; rounded heading normalized to `[0, 360)`); `SYS_STATUS`/`BATTERY_STATUS` sentinel `-1`/`0`/`65535` clears stale values; `BATTERY_STATUS.voltages_ext` is summed only when all 10 base cells are valid; stale `GPS_RAW_INT` or `NO_GPS`/`NO_FIX` prevents publishing unverified coordinates; fresh `GLOBAL_POSITION_INT` heading/kinematics take precedence over `VFR_HUD`; `RADIO_STATUS.rssi` is unitless `0..254`, so `signal_strength_dbm` remains `null`.
+
+### 4. Bridge Tests & Quality Checks
+
+```powershell
+cd px4
+.\.venv\Scripts\ruff.exe check .
+.\.venv\Scripts\ruff.exe format --check .
+.\.venv\Scripts\pytest.exe -v
+```
+
+### Troubleshooting
+- **Bridge sits at `waiting for vehicle telemetry`:** Confirm PX4 SITL is actually running, check Windows Firewall allows UDP `14540`, and verify WSL2 mirrored networking (`wsl --shutdown` after editing `.wslconfig`) or run the bridge inside WSL2 with a reachable backend interface.
+- **Repeated `incomplete_skip` counts:** The vehicle has not yet acquired a fresh `GPS_RAW_INT` fix (2D/3D+) or sent valid non-`-1` battery remaining within `PX4_MAX_STATE_AGE_SECONDS`. Wait for EKF/GPS lock in PX4 (`commander status` inside `pxh>`).
+- **Bridge stops after `HTTP 401` / `403`:** After `PX4_MAX_CONSECUTIVE_AUTH_FAILURES` (default `3`) consecutive auth failures (only HTTP `2xx` resets the counter; `400`/`422`/`5xx` do not), the bridge halts cleanly instead of retrying indefinitely. Verify `PX4_DRONE_ID` matches `PX4_DRONE_API_KEY` and the drone key has not been revoked or retired.
+- **Rejected `HTTP 400` / `422` payload policy:** Permanently rejected client-error payloads are not marked as successfully sent, and the bridge suppresses re-submitting the exact same `(position_version, payload_fields)` signature until either the vehicle state updates (e.g., battery/fix/flight mode changes) or a newer `GLOBAL_POSITION_INT` sample arrives.
+- **No `flight_mode` or `armed` status:** Only `MAV_AUTOPILOT_PX4` (`12`) heartbeats from autopilot component `1` decode PX4 `custom_mode`; GCS heartbeats (`MAV_TYPE_GCS`) and non-autopilot components are ignored and do not refresh link liveness.
