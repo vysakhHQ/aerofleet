@@ -615,3 +615,15 @@ npm run build
 
 ### Required Status Checks
 When branch protection is enabled on `main`, require all five checks: `backend`, `simulator`, `px4`, `frontend`, and `docker`. Note that repository settings (switching the default branch to `main` and enabling branch protection) must be configured in GitHub separately.
+
+---
+
+## AWS Deployment with Terraform (Milestone 8)
+
+Single-host, cost-conscious AWS EC2 deployment lives under [`infra/terraform/`](infra/terraform/):
+
+- Dedicated VPC (`10.20.0.0/16`), public subnet, IGW, and security group exposing only `80`/`443` (and optional restricted SSH from `admin_ssh_cidr`). PostgreSQL (`5432`), FastAPI (`8000`), and Nginx (`8080`) remain private.
+- Ubuntu 24.04 LTS EC2 host (default `t3.small`, IMDSv2 enforced), Elastic IP, least-privilege IAM role (`AmazonSSMManagedInstanceCore`), encrypted `gp3` root and persistent data volumes (`prevent_destroy = true`), and monthly AWS Budgets alerts.
+- Automated Let's Encrypt HTTPS via Caddy reverse-proxying to the existing `docker-compose.yml` + `docker-compose.prod.yml` stack on `127.0.0.1:8080`.
+
+See [`infra/terraform/README.md`](infra/terraform/README.md) for prerequisites, Terraform commands, DNS/HTTPS setup, secret handling, cost estimates, and teardown notes.

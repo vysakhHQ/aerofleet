@@ -1,0 +1,30 @@
+# Copy to terraform.tfvars and replace all placeholder values.
+# NEVER commit terraform.tfvars, *.tfstate, or real credentials/emails/keys.
+
+aws_region  = "us-east-1"
+environment = "production"
+
+# Low-cost x86_64 EC2 sizing (t3.small = 2 vCPU, 2 GiB RAM)
+instance_type       = "t3.small"
+root_volume_size_gb = 30
+data_volume_size_gb = 20
+swap_size_gb        = 2
+
+# Restrict SSH strictly to your public IP (/32 recommended). Set enable_ssh = false to use SSM only.
+enable_ssh     = true
+admin_ssh_cidr = "203.0.113.10/32"
+# Optional OpenSSH PUBLIC key (never paste a private key)
+ssh_public_key = ""
+
+# DNS hostname pointed at the Elastic IP output after terraform apply
+domain_name = "CHANGE_ME_aerofleet.example.com"
+acme_email  = "CHANGE_ME_ops@example.com"
+
+# Repository source cloned into /opt/aerofleet/app on bootstrap
+app_repo_url = "https://github.com/vysakhHQ/aerofleet.git"
+app_git_ref  = "main"
+
+# Monthly AWS Budgets alert threshold (notification only, NOT a hard spending cap;
+# alerts at 80% actual, 100% actual, and 100% forecasted)
+monthly_budget_limit_usd = 25
+budget_alert_emails      = ["CHANGE_ME_billing-alerts@example.com"]

@@ -45,10 +45,17 @@ tmp/
 node_modules/
 npm-debug.log*
 
-# Terraform state (reserved for later milestones)
+# Terraform state and sensitive inputs
 .terraform/
 *.tfstate
 *.tfstate.*
+*.tfvars
+!*.tfvars.example
+*.tfplan
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
 
 # IDE & OS metadata
 .vscode/
