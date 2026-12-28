@@ -559,3 +559,59 @@ cd px4
 - **Bridge stops after `HTTP 401` / `403`:** After `PX4_MAX_CONSECUTIVE_AUTH_FAILURES` (default `3`) consecutive auth failures (only HTTP `2xx` resets the counter; `400`/`422`/`5xx` do not), the bridge halts cleanly instead of retrying indefinitely. Verify `PX4_DRONE_ID` matches `PX4_DRONE_API_KEY` and the drone key has not been revoked or retired.
 - **Rejected `HTTP 400` / `422` payload policy:** Permanently rejected client-error payloads are not marked as successfully sent, and the bridge suppresses re-submitting the exact same `(position_version, payload_fields)` signature until either the vehicle state updates (e.g., battery/fix/flight mode changes) or a newer `GLOBAL_POSITION_INT` sample arrives.
 - **No `flight_mode` or `armed` status:** Only `MAV_AUTOPILOT_PX4` (`12`) heartbeats from autopilot component `1` decode PX4 `custom_mode`; GCS heartbeats (`MAV_TYPE_GCS`) and non-autopilot components are ignored and do not refresh link liveness.
+
+---
+
+## GitHub Actions CI (Milestone 7)
+
+Continuous integration is defined in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) using read-only `GITHUB_TOKEN` permissions (`contents: read`), SHA-pinned official actions, dependency caching, concurrency cancellation for obsolete PR runs, and zero repository secrets.
+
+### Triggers
+- `pull_request` targeting `main`
+- `push` targeting `main`
+- `workflow_dispatch` (manual runs)
+
+### Parallel Jobs (`ubuntu-latest`)
+1. **`backend`** — Python 3.13 + `postgres:17-alpine` service with health check: locked install (`pip install -r requirements.lock.txt` + `pip install --no-deps -e .`), `pip check`, `ruff check .`, `ruff format --check .`, explicit PostgreSQL connectivity probe, `alembic upgrade head`, `alembic check`, `pytest -v -rs`, and JUnit XML verification failing if any test is skipped.
+2. **`simulator`** — Python 3.13: locked install, `pip check`, `ruff check .`, `ruff format --check .`, and `pytest -v`.
+3. **`px4`** — Python 3.13 (full repository checkout so tests can import `backend/app/schemas/telemetry.py`): locked install, `pip check`, `ruff check .`, `ruff format --check .`, and `pytest -v`.
+4. **`frontend`** — Node.js 24: `npm ci`, `npm run lint`, `npm run typecheck`, `npm test -- --run`, and `npm run build`.
+5. **`docker`** — Docker Buildx: validates `docker-compose.yml` with both `docker-compose.dev.yml` and `docker-compose.prod.yml` using synthetic CI-only env vars, then builds `backend` (`target: runtime`) and `frontend` (`target: prod`) without pushing images, deploying, or passing secret build arguments.
+
+### Local Verification Commands
+
+```powershell
+# Backend (requires local PostgreSQL and DATABASE_URL / TEST_DATABASE_URL set)
+cd backend
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\ruff.exe check .
+.\.venv\Scripts\ruff.exe format --check .
+.\.venv\Scripts\alembic.exe upgrade head
+.\.venv\Scripts\alembic.exe check
+.\.venv\Scripts\pytest.exe -v -rs
+
+# Simulator
+cd simulator
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\ruff.exe check .
+.\.venv\Scripts\ruff.exe format --check .
+.\.venv\Scripts\pytest.exe -v
+
+# PX4 bridge
+cd px4
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\ruff.exe check .
+.\.venv\Scripts\ruff.exe format --check .
+.\.venv\Scripts\pytest.exe -v
+
+# Frontend
+cd frontend
+npm ci
+npm run lint
+npm run typecheck
+npm test -- --run
+npm run build
+```
+
+### Required Status Checks
+When branch protection is enabled on `main`, require all five checks: `backend`, `simulator`, `px4`, `frontend`, and `docker`. Note that repository settings (switching the default branch to `main` and enabling branch protection) must be configured in GitHub separately.
