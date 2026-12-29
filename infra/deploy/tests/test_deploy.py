@@ -24,6 +24,22 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEPLOY_SRC = REPO_ROOT / "infra" / "deploy" / "deploy.sh"
 USER_DATA_SRC = REPO_ROOT / "infra" / "terraform" / "templates" / "user_data.sh.tftpl"
+NGINX_CONF_SRC = REPO_ROOT / "frontend" / "nginx.conf"
+
+EXPECTED_CSP = (
+    "default-src 'self'; script-src 'self'; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com; "
+    "img-src 'self' data: https://*.tile.openstreetmap.org; "
+    "connect-src 'self' ws: wss:; "
+    "object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+)
+EXPECTED_SECURITY_HEADERS = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "strict-origin-when-cross-origin"),
+    ("Content-Security-Policy-Report-Only", EXPECTED_CSP),
+)
 
 SHA_OLD = "1111111111111111111111111111111111111111"
 SHA_NEW = "2222222222222222222222222222222222222222"
@@ -1062,6 +1078,80 @@ class DeployScriptRegressionTests(unittest.TestCase):
             items.append((label, lambda s=stage, e=env_over: _no_prune_on_failed_stage(s, e)))
 
         self._run_parallel(items)
+
+    def test_http_security_config(self) -> None:
+        def extract_block(src: str, start_idx: int) -> str:
+            depth = 0
+            for pos in range(start_idx, len(src)):
+                if src[pos] == "{":
+                    depth += 1
+                elif src[pos] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return src[start_idx + 1 : pos]
+            raise AssertionError("unbalanced braces in config")
+
+        # 1. Caddyfile embedded in rendered bootstrap
+        m_caddy = re.search(
+            r"cat > /etc/caddy/Caddyfile <<EOF\n(.*?)\nEOF\n",
+            self.user_data_compact,
+            re.S,
+        )
+        self.assertIsNotNone(m_caddy, "Caddyfile heredoc missing from rendered bootstrap")
+        caddy = m_caddy.group(1)  # type: ignore[union-attr]
+        self.assertIn("request_body {", caddy)
+        self.assertIn("max_size 1MB", caddy)
+        self.assertIn("(sec_headers) {", caddy)
+        self.assertIn("import sec_headers", caddy)
+        m_err = re.search(r"handle_errors\s*\{", caddy)
+        self.assertIsNotNone(m_err, "handle_errors block missing from Caddyfile")
+        err_body = extract_block(caddy, m_err.end() - 1)  # type: ignore[union-attr]
+        self.assertIn("import sec_headers", err_body)
+        self.assertIn('respond "{err.status_code} {err.status_text}" {err.status_code}', err_body)
+        self.assertIn('Strict-Transport-Security "max-age=31536000; includeSubDomains"', caddy)
+        self.assertIn("-Server", caddy)
+        self.assertNotIn("rate_limit", caddy)
+        for hdr, val in EXPECTED_SECURITY_HEADERS:
+            self.assertEqual(caddy.count(f'{hdr} "{val}"'), 1)
+
+        # 2. Production Nginx config (body limit, header inheritance, exact CSP)
+        nginx = NGINX_CONF_SRC.read_text(encoding="utf-8")
+        self.assertNotIn("limit_req", nginx)
+        self.assertRegex(nginx, r"(?m)^\s*client_max_body_size\s+1m;")
+
+        srv_m = re.search(r"(?m)^server\s*\{", nginx)
+        self.assertIsNotNone(srv_m)
+        srv_body = extract_block(nginx, srv_m.end() - 1)  # type: ignore[union-attr]
+        loc_matches = list(re.finditer(r"location\s+([^{]+?)\s*\{", srv_body))
+        self.assertGreaterEqual(len(loc_matches), 5)
+
+        loc_bodies: dict[str, str] = {}
+        srv_only = srv_body
+        for lm in reversed(loc_matches):
+            body = extract_block(srv_body, lm.end() - 1)
+            loc_bodies[lm.group(1).strip()] = body
+            end_pos = lm.end() + len(body) + 1
+            srv_only = srv_only[: lm.start()] + srv_only[end_pos:]
+
+        def parse_add_headers(block: str) -> list[tuple[str, str]]:
+            return re.findall(r'add_header\s+([^\s"]+)\s+"([^"]*)"\s+always;', block)
+
+        def assert_has_exact_sec_headers(label: str, hdrs: list[tuple[str, str]]) -> None:
+            for name, expected_val in EXPECTED_SECURITY_HEADERS:
+                vals = [v for k, v in hdrs if k == name]
+                self.assertEqual(
+                    vals,
+                    [expected_val],
+                    f"[{label}] expected exactly one {name}={expected_val!r}, got {vals!r}",
+                )
+
+        assert_has_exact_sec_headers("server", parse_add_headers(srv_only))
+        for path in ("/api/", "/api/v1/ws/", "/assets/", "/", "= /healthz"):
+            self.assertIn(path, loc_bodies, f"missing location {path}")
+            loc_hdrs = parse_add_headers(loc_bodies[path])
+            if loc_hdrs:
+                # Any location declaring add_header drops server-level inheritance.
+                assert_has_exact_sec_headers(f"location {path}", loc_hdrs)
 
     def test_post_init_validation_and_env_hardening(self) -> None:
         cases = [
