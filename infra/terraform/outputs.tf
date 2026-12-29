@@ -8,6 +8,11 @@ output "public_subnet_id" {
   value       = aws_subnet.public.id
 }
 
+output "availability_zone" {
+  description = "Pinned AWS Availability Zone hosting the public subnet, EC2 instance, and persistent EBS data volume."
+  value       = aws_subnet.public.availability_zone
+}
+
 output "security_group_id" {
   description = "ID of the EC2 security group."
   value       = aws_security_group.ec2.id
@@ -49,11 +54,16 @@ output "dns_record_instruction" {
 }
 
 output "ssh_command" {
-  description = "SSH command when enable_ssh is true (null when SSH ingress is disabled)."
-  value       = var.enable_ssh ? "ssh ubuntu@${aws_eip.app.public_ip}" : null
+  description = "SSH command only when enable_ssh is true and ssh_public_key is configured (null in the default SSM-only configuration)."
+  value       = var.enable_ssh && trimspace(var.ssh_public_key) != "" ? "ssh ubuntu@${aws_eip.app.public_ip}" : null
 }
 
 output "ssm_command" {
-  description = "Keyless AWS Systems Manager Session Manager command."
+  description = "Default keyless AWS Systems Manager Session Manager command (requires AWS CLI v2, Session Manager plugin, and caller ssm:StartSession permission)."
   value       = "aws ssm start-session --target ${aws_instance.app.id} --region ${var.aws_region}"
+}
+
+output "admin_access_mode" {
+  description = "Active administrative access mode for the EC2 host."
+  value       = var.enable_ssh ? "ssm-and-restricted-ssh" : "ssm-only"
 }

@@ -20,9 +20,36 @@ APP_DIR="$${APP_ROOT}/app"
 
 export DEBIAN_FRONTEND=noninteractive
 
+BOOTSTRAP_STAGE="init"
+BOOTSTRAP_STATUS_FILE="/var/lib/aerofleet-bootstrap.status"
+
+record_stage() {
+  BOOTSTRAP_STAGE="$1"
+  printf 'stage=%s\nstatus=in_progress\nupdated_at=%s\n' "$${BOOTSTRAP_STAGE}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$${BOOTSTRAP_STATUS_FILE}"
+}
+
+on_bootstrap_err() {
+  local rc="$?"
+  local line_no="$1"
+  printf 'stage=%s\nstatus=failed\nexit_code=%s\nline=%s\nupdated_at=%s\n' "$${BOOTSTRAP_STAGE}" "$${rc}" "$${line_no}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$${BOOTSTRAP_STATUS_FILE}" || true
+  echo "[aerofleet] ERROR: Failed stage '$${BOOTSTRAP_STAGE}' (line $${line_no}, exit $${rc}). See $${BOOTSTRAP_STATUS_FILE} and /var/log/aerofleet-bootstrap.log." >&2
+}
+
+die() { echo "[aerofleet] ERROR: $1" >&2; exit 1; }
+
+trap 'on_bootstrap_err "$${LINENO}"' ERR
+
+apt_get() {
+  if ! apt-get -o DPkg::Lock::Timeout=60 -o Acquire::Retries=3 "$@"; then
+    echo "[aerofleet] ERROR: apt-get $* failed at '$${BOOTSTRAP_STAGE}' (check locks/DNS/HTTPS)." >&2
+    return 1
+  fi
+}
+
 # 1. Base OS packages
-apt-get update -y
-apt-get install -y --no-install-recommends \
+record_stage "1-base-packages"
+apt_get update -y
+apt_get install -y --no-install-recommends \
   ca-certificates \
   curl \
   debian-archive-keyring \
@@ -33,21 +60,195 @@ apt-get install -y --no-install-recommends \
   lsb-release \
   util-linux
 
-# 2. Optional swapfile to protect small EC2 hosts during Docker builds
-if [ "$${SWAP_SIZE_GB}" -gt 0 ] && [ ! -f /swapfile ]; then
-  fallocate -l "$${SWAP_SIZE_GB}G" /swapfile
-  chmod 600 /swapfile
-  mkswap /swapfile
-  swapon /swapfile
-  if ! grep -q '^/swapfile ' /etc/fstab; then
+# 2. Optional swapfile to protect small EC2 hosts during Docker builds (safe after partial failure)
+record_stage "2-swapfile"
+if [ "$${SWAP_SIZE_GB}" -gt 0 ]; then
+  SWAP_BYTES=$((SWAP_SIZE_GB * 1024 * 1024 * 1024))
+  ACTIVE_SWAPS="$(swapon --show=NAME --noheadings)"
+  if ! printf '%s\n' "$${ACTIVE_SWAPS}" | grep -Fxq '/swapfile'; then
+    if [ -f /swapfile ]; then
+      CURRENT_SWAP_BYTES="$(stat -c '%s' /swapfile)"
+      if [ "$${CURRENT_SWAP_BYTES}" -ne "$${SWAP_BYTES}" ]; then
+        echo "[aerofleet] Removing incomplete /swapfile ($${CURRENT_SWAP_BYTES} bytes, expected $${SWAP_BYTES})."
+        rm -f /swapfile
+      fi
+    fi
+    if [ ! -f /swapfile ]; then
+      rm -f /swapfile.tmp
+      fallocate -l "$${SWAP_SIZE_GB}G" /swapfile.tmp
+      chmod 600 /swapfile.tmp
+      mkswap /swapfile.tmp
+      mv -f /swapfile.tmp /swapfile
+    else
+      chmod 600 /swapfile
+      SWAP_TYPE="$(blkid -p -s TYPE -o value /swapfile 2>/dev/null || true)"
+      if [ "$${SWAP_TYPE}" != "swap" ]; then
+        mkswap /swapfile
+      fi
+    fi
+    swapon /swapfile
+  fi
+  if ! grep -Eq '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab; then
     echo '/swapfile none swap sw 0 0' >> /etc/fstab
   fi
 fi
 
-# 3. Locate, format (only if empty), and mount the persistent encrypted EBS data volume
+# 3. Locate, format (only if genuinely empty), and mount the persistent encrypted EBS data volume
+record_stage "3-ebs-storage"
+check_not_root_disk() {
+  local candidate_dev="$1"
+  local candidate_real root_src_raw root_src root_pk_raw root_type_raw cand_pk_raw cand_type_raw
+  local root_disk cand_parent
+
+  if [ -z "$${candidate_dev}" ]; then
+    die "Candidate data device path is empty; refusing to proceed."
+  fi
+
+  if ! candidate_real="$(readlink -f "$${candidate_dev}")" || [ -z "$${candidate_real}" ]; then
+    die "readlink failed on candidate $${candidate_dev}."
+  fi
+
+  if ! root_src_raw="$(findmnt -n -o SOURCE /)"; then
+    die "findmnt / failed; refusing $${candidate_real}."
+  fi
+  if [ -z "$${root_src_raw}" ]; then
+    die "findmnt / empty; refusing $${candidate_real}."
+  fi
+
+  if ! root_src="$(readlink -f "$${root_src_raw}")" || [ -z "$${root_src}" ]; then
+    die "readlink failed on root $${root_src_raw}."
+  fi
+
+  if [ "$${candidate_real}" = "$${root_src}" ]; then
+    die "Refusing root fs device $${candidate_real}."
+  fi
+
+  if ! root_pk_raw="$(lsblk -d -no PKNAME "$${root_src}")"; then
+    die "lsblk PKNAME failed on root $${root_src}."
+  fi
+  if ! root_type_raw="$(lsblk -d -no TYPE "$${root_src}")"; then
+    die "lsblk TYPE failed on root $${root_src}."
+  fi
+  case "$${root_pk_raw}" in
+    *$'\n'*|*' '*|*$'\t'*)
+      die "Multi-value PKNAME on root $${root_src}."
+      ;;
+  esac
+  case "$${root_type_raw}" in
+    *$'\n'*|*' '*|*$'\t'*)
+      die "Multi-value TYPE on root $${root_src}."
+      ;;
+  esac
+
+  if [ "$${root_type_raw}" = "part" ]; then
+    if [ -z "$${root_pk_raw}" ]; then
+      die "Empty PKNAME on root part $${root_src}."
+    fi
+    if ! root_disk="$(readlink -f "/dev/$${root_pk_raw}")" || [ -z "$${root_disk}" ]; then
+      die "readlink failed on root disk /dev/$${root_pk_raw}."
+    fi
+  elif [ "$${root_type_raw}" = "disk" ] && [ -z "$${root_pk_raw}" ]; then
+    root_disk="$${root_src}"
+  else
+    die "Ambiguous root layout ($${root_src}, $${root_type_raw:-?}/$${root_pk_raw:-?})."
+  fi
+
+  if [ "$${candidate_real}" = "$${root_disk}" ] || { [ -n "$${root_pk_raw}" ] && [ "$${candidate_real}" = "/dev/$${root_pk_raw}" ]; }; then
+    die "Refusing root disk $${candidate_real}."
+  fi
+
+  if ! cand_pk_raw="$(lsblk -d -no PKNAME "$${candidate_real}")"; then
+    die "lsblk PKNAME failed on $${candidate_real}."
+  fi
+  if ! cand_type_raw="$(lsblk -d -no TYPE "$${candidate_real}")"; then
+    die "lsblk TYPE failed on $${candidate_real}."
+  fi
+  case "$${cand_pk_raw}" in
+    *$'\n'*|*' '*|*$'\t'*)
+      die "Multi-value PKNAME on $${candidate_real}."
+      ;;
+  esac
+  case "$${cand_type_raw}" in
+    *$'\n'*|*' '*|*$'\t'*)
+      die "Multi-value TYPE on $${candidate_real}."
+      ;;
+  esac
+
+  if [ "$${cand_type_raw}" = "part" ]; then
+    if [ -z "$${cand_pk_raw}" ]; then
+      die "Empty PKNAME on part $${candidate_real}."
+    fi
+    if ! cand_parent="$(readlink -f "/dev/$${cand_pk_raw}")" || [ -z "$${cand_parent}" ]; then
+      die "readlink failed on /dev/$${cand_pk_raw}."
+    fi
+    if [ "$${cand_parent}" = "$${root_disk}" ] || { [ -n "$${root_pk_raw}" ] && [ "$${cand_pk_raw}" = "$${root_pk_raw}" ]; }; then
+      die "Refusing root-disk partition $${candidate_real}."
+    fi
+  elif [ "$${cand_type_raw}" = "disk" ] && [ -z "$${cand_pk_raw}" ]; then
+    :
+  else
+    die "Ambiguous device layout ($${candidate_real}, $${cand_type_raw:-?}/$${cand_pk_raw:-?})."
+  fi
+}
+
+ensure_fstab_entry() {
+  local source_spec="$1"
+  local mount_target="$2"
+  local fs_type="$3"
+  local mount_opts="$4"
+  local dump_freq="$5"
+  local fsck_pass="$6"
+  local fstab_file="/etc/fstab"
+  local fstab_status
+
+  fstab_status="$(awk -v src="$${source_spec}" -v tgt="$${mount_target}" -v fst="$${fs_type}" '
+    /^[[:space:]]*($|#)/ { next }
+    {
+      if ($1 == src && $2 == tgt && $3 == fst) { exact = 1; next }
+      if ($2 == tgt) { conflict = "target " tgt " already mapped to " $1 " (" $3 ")"; exit 0 }
+      if ($1 == src) { conflict = "source " src " already mapped to " $2 " (" $3 ")"; exit 0 }
+    }
+    END {
+      if (conflict != "") { print "CONFLICT:" conflict }
+      else if (exact == 1) { print "EXISTS" }
+      else { print "MISSING" }
+    }
+  ' "$${fstab_file}")"
+
+  case "$${fstab_status}" in
+    EXISTS)
+      echo "[aerofleet] /etc/fstab already contains $${source_spec} -> $${mount_target} ($${fs_type})."
+      ;;
+    CONFLICT:*)
+      die "Conflicting /etc/fstab entry detected ($${fstab_status#CONFLICT:}); refusing to modify $${fstab_file}."
+      ;;
+    MISSING)
+      local tmp_fstab
+      tmp_fstab="$(mktemp "$(dirname "$${fstab_file}")/.fstab.XXXXXX")"
+      if ! {
+        cat "$${fstab_file}"
+        if [ -s "$${fstab_file}" ] && [ -n "$(tail -c 1 "$${fstab_file}")" ]; then
+          printf '\n'
+        fi
+        printf '%s %s %s %s %s %s\n' "$${source_spec}" "$${mount_target}" "$${fs_type}" "$${mount_opts}" "$${dump_freq}" "$${fsck_pass}"
+      } > "$${tmp_fstab}"; then
+        rm -f "$${tmp_fstab}"
+        exit 1
+      fi
+      chown root:root "$${tmp_fstab}"
+      chmod 0644 "$${tmp_fstab}"
+      mv -f "$${tmp_fstab}" "$${fstab_file}"
+      echo "[aerofleet] Added /etc/fstab entry: $${source_spec} $${mount_target} $${fs_type} $${mount_opts} $${dump_freq} $${fsck_pass}"
+      ;;
+    *)
+      die "Unexpected /etc/fstab check result: $${fstab_status}"
+      ;;
+  esac
+}
+
 VOL_SERIAL="$${DATA_VOLUME_ID//-/}"
 DATA_DEVICE=""
-for attempt in $(seq 1 60); do
+for _ in $(seq 1 60); do
   for candidate in \
     "/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_$${VOL_SERIAL}" \
     "/dev/xvdf" \
@@ -61,29 +262,88 @@ for attempt in $(seq 1 60); do
 done
 
 if [ -z "$${DATA_DEVICE}" ]; then
-  echo "[aerofleet] ERROR: persistent data volume $${DATA_VOLUME_ID} did not attach in time." >&2
-  exit 1
+  die "persistent data volume $${DATA_VOLUME_ID} did not attach in time."
 fi
 
-if ! blkid -s TYPE -o value "$${DATA_DEVICE}" >/dev/null 2>&1; then
-  echo "[aerofleet] Initializing ext4 filesystem on $${DATA_DEVICE}"
+check_not_root_disk "$${DATA_DEVICE}"
+
+# Low-level signature probe (bypasses blkid cache) and block layout check.
+# blkid -p exit codes: 0 = signature found, 2 = genuinely empty, anything else = probe error.
+PROBE_RC=0
+blkid -p "$${DATA_DEVICE}" >/dev/null 2>&1 || PROBE_RC=$?
+EXISTING_FS_TYPE="$(blkid -p -s TYPE -o value "$${DATA_DEVICE}" 2>/dev/null || true)"
+EXISTING_PT_TYPE="$(blkid -p -s PTTYPE -o value "$${DATA_DEVICE}" 2>/dev/null || true)"
+if ! LSBLK_TYPES="$(lsblk -nr -o TYPE "$${DATA_DEVICE}")"; then
+  die "Failed to inspect block layout of $${DATA_DEVICE}; refusing to format."
+fi
+if [ -z "$${LSBLK_TYPES}" ]; then
+  die "Empty lsblk layout output for $${DATA_DEVICE}; refusing to format."
+fi
+CHILD_PARTS="$(printf '%s\n' "$${LSBLK_TYPES}" | grep -v '^$' | grep -vc '^disk$' || true)"
+
+if [ "$${PROBE_RC}" -eq 2 ] && [ -z "$${EXISTING_FS_TYPE}" ] && [ -z "$${EXISTING_PT_TYPE}" ] && [ "$${CHILD_PARTS}" -eq 0 ]; then
+  if mountpoint -q "$${DATA_MOUNT}" || [ -n "$(findmnt -n -S "$${DATA_DEVICE}" 2>/dev/null || true)" ]; then
+    die "$${DATA_DEVICE} appears unformatted but is currently mounted; refusing to format."
+  fi
+  echo "[aerofleet] Initializing ext4 filesystem on genuinely empty device $${DATA_DEVICE}"
   mkfs.ext4 -L aerofleet-data "$${DATA_DEVICE}"
+  if command -v udevadm >/dev/null 2>&1; then
+    udevadm settle || true
+  fi
+elif [ "$${PROBE_RC}" -eq 0 ]; then
+  if [ -n "$${EXISTING_PT_TYPE}" ] || [ "$${CHILD_PARTS}" -gt 0 ]; then
+    die "$${DATA_DEVICE} has partition table ($${EXISTING_PT_TYPE:-?}) or children ($${CHILD_PARTS})."
+  fi
+  if [ "$${EXISTING_FS_TYPE}" != "ext4" ]; then
+    die "$${DATA_DEVICE} non-ext4/unknown ($${EXISTING_FS_TYPE:-?})."
+  fi
+  echo "[aerofleet] Existing ext4 filesystem detected on $${DATA_DEVICE}; preserving data and skipping format."
+else
+  die "blkid failed (rc=$${PROBE_RC}) on $${DATA_DEVICE} ($${EXISTING_FS_TYPE:-none}/$${EXISTING_PT_TYPE:-none}/$${CHILD_PARTS})."
 fi
 
-DATA_UUID="$(blkid -s UUID -o value "$${DATA_DEVICE}")"
-mkdir -p "$${DATA_MOUNT}"
-if ! grep -q "UUID=$${DATA_UUID}" /etc/fstab; then
-  echo "UUID=$${DATA_UUID} $${DATA_MOUNT} ext4 defaults,nofail 0 2" >> /etc/fstab
+DATA_UUID="$(blkid -p -s UUID -o value "$${DATA_DEVICE}" 2>/dev/null || true)"
+if ! [[ "$${DATA_UUID}" =~ ^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$ ]]; then
+  die "Invalid or empty filesystem UUID ('$${DATA_UUID}') on $${DATA_DEVICE}."
 fi
+
+install -d -o root -g root -m 0755 "$${DATA_MOUNT}"
+# nofail keeps the host bootable for SSM recovery if the volume fails to attach;
+# Docker and Caddy drop-ins strictly block service startup without the mount.
+ensure_fstab_entry "UUID=$${DATA_UUID}" "$${DATA_MOUNT}" "ext4" "defaults,nofail,noatime,x-systemd.device-timeout=30s" "0" "2"
+systemctl daemon-reload
+
+if mountpoint -q "$${DATA_MOUNT}"; then
+  MOUNTED_UUID="$(findmnt -n -o UUID --target "$${DATA_MOUNT}" 2>/dev/null || true)"
+  if [ "$${MOUNTED_UUID}" != "$${DATA_UUID}" ]; then
+    die "$${DATA_MOUNT} is mounted with unexpected UUID ($${MOUNTED_UUID:-unknown}, expected $${DATA_UUID}); refusing to proceed."
+  fi
+else
+  if ! mount "$${DATA_MOUNT}"; then
+    die "Failed to mount persistent data volume UUID=$${DATA_UUID} at $${DATA_MOUNT}."
+  fi
+fi
+
 if ! mountpoint -q "$${DATA_MOUNT}"; then
-  mount "$${DATA_MOUNT}"
+  die "$${DATA_MOUNT} is not a mountpoint after mount; refusing to write persistent state to root filesystem."
+fi
+FINAL_MOUNTED_UUID="$(findmnt -n -o UUID --target "$${DATA_MOUNT}" 2>/dev/null || true)"
+if [ "$${FINAL_MOUNTED_UUID}" != "$${DATA_UUID}" ]; then
+  die "Mounted UUID at $${DATA_MOUNT} ($${FINAL_MOUNTED_UUID:-unknown}) does not match $${DATA_UUID}."
 fi
 
-mkdir -p "$${DATA_MOUNT}/docker" "$${DATA_MOUNT}/caddy" "$${APP_ROOT}"
-chown root:root "$${APP_ROOT}"
-chmod 0755 "$${APP_ROOT}"
+chown root:root "$${DATA_MOUNT}"
+chmod 0755 "$${DATA_MOUNT}"
+if [ ! -d "$${DATA_MOUNT}/docker" ]; then
+  install -d -o root -g root -m 0710 "$${DATA_MOUNT}/docker"
+else
+  chown root:root "$${DATA_MOUNT}/docker"
+  chmod 0710 "$${DATA_MOUNT}/docker"
+fi
+install -d -o root -g root -m 0755 "$${APP_ROOT}"
 
 # 4. Install Docker Engine + Compose plugin from official Docker apt repository
+record_stage "4-docker"
 install -m 0755 -d /etc/apt/keyrings
 if [ ! -f /etc/apt/keyrings/docker.asc ]; then
   curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
@@ -94,9 +354,13 @@ cat > /etc/apt/sources.list.d/docker.list <<EOF
 deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$${VERSION_CODENAME}") stable
 EOF
 
-# Place Docker data-root on the persistent data volume BEFORE installing/starting
-# docker-ce so Docker never initializes /var/lib/docker and Compose named volumes
-# (including postgres_data) persist on encrypted EBS from first startup.
+# Place Docker data-root on the persistent data volume and enforce mount ordering
+# BEFORE installing/starting docker-ce so Docker never initializes /var/lib/docker
+# or writes Compose named volumes (including postgres_data) to the root filesystem.
+if ! mountpoint -q "$${DATA_MOUNT}"; then
+  die "$${DATA_MOUNT} is not mounted; refusing to configure or start Docker."
+fi
+
 mkdir -p /etc/docker
 cat > /etc/docker/daemon.json <<EOF
 {
@@ -109,14 +373,28 @@ cat > /etc/docker/daemon.json <<EOF
 }
 EOF
 
-apt-get update -y
-apt-get install -y --no-install-recommends \
+install -d -o root -g root -m 0755 /etc/systemd/system/docker.service.d
+cat > /etc/systemd/system/docker.service.d/10-aerofleet-storage.conf <<EOF
+[Unit]
+RequiresMountsFor=$${DATA_MOUNT}
+AssertPathIsMountPoint=$${DATA_MOUNT}
+EOF
+chown root:root /etc/systemd/system/docker.service.d/10-aerofleet-storage.conf
+chmod 0644 /etc/systemd/system/docker.service.d/10-aerofleet-storage.conf
+systemctl daemon-reload
+
+apt_get update -y
+apt_get install -y --no-install-recommends \
   docker-ce \
   docker-ce-cli \
   containerd.io \
   docker-buildx-plugin \
   docker-compose-plugin
 
+systemctl daemon-reload
+if ! mountpoint -q "$${DATA_MOUNT}"; then
+  die "$${DATA_MOUNT} is not mounted; refusing to start Docker."
+fi
 systemctl enable docker
 systemctl restart docker
 
@@ -125,6 +403,7 @@ if id ubuntu >/dev/null 2>&1; then
 fi
 
 # 5. Install Caddy for automated Let's Encrypt HTTPS termination on :80/:443
+record_stage "5-caddy"
 if [ ! -f /usr/share/keyrings/caddy-stable-archive-keyring.gpg ]; then
   curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
     | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
@@ -132,17 +411,100 @@ fi
 curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
   > /etc/apt/sources.list.d/caddy-stable.list
 
-apt-get update -y
-apt-get install -y --no-install-recommends caddy
+apt_get update -y
+apt_get install -y --no-install-recommends caddy
 
-# Persist Caddy TLS certificates and ACME account state on the data volume.
-systemctl stop caddy || true
-if [ -d /var/lib/caddy ] && [ ! -L /var/lib/caddy ]; then
-  cp -a /var/lib/caddy/. "$${DATA_MOUNT}/caddy/" || true
-  rm -rf /var/lib/caddy
+# Persist Caddy TLS certificates and ACME account state on the persistent data volume
+# via a systemd-ordered bind mount at /var/lib/caddy (never a fragile symlink).
+if systemctl is-active --quiet caddy; then
+  systemctl stop caddy
 fi
+
+if ! mountpoint -q "$${DATA_MOUNT}"; then
+  die "$${DATA_MOUNT} is not mounted; refusing to configure or start Caddy."
+fi
+
+if [ ! -d "$${DATA_MOUNT}/caddy" ]; then
+  install -d -o caddy -g caddy -m 0750 "$${DATA_MOUNT}/caddy"
+else
+  chown -R caddy:caddy "$${DATA_MOUNT}/caddy"
+  chmod 0750 "$${DATA_MOUNT}/caddy"
+fi
+
+if [ -L /var/lib/caddy ]; then
+  SYMLINK_TARGET="$(readlink -f /var/lib/caddy || true)"
+  if [ "$${SYMLINK_TARGET}" != "$${DATA_MOUNT}/caddy" ]; then
+    die "/var/lib/caddy is a symlink to unexpected target ($${SYMLINK_TARGET:-unresolved}); refusing to modify."
+  fi
+  echo "[aerofleet] Migrating legacy /var/lib/caddy symlink to bind mount (preserving $${DATA_MOUNT}/caddy)."
+  rm /var/lib/caddy
+  install -d -o caddy -g caddy -m 0750 /var/lib/caddy
+elif mountpoint -q /var/lib/caddy; then
+  CADDY_ID="$(stat -c '%d:%i' /var/lib/caddy)"
+  DATA_CADDY_ID="$(stat -c '%d:%i' "$${DATA_MOUNT}/caddy")"
+  if [ "$${CADDY_ID}" != "$${DATA_CADDY_ID}" ]; then
+    die "/var/lib/caddy mount mismatch ($${CADDY_ID} != $${DATA_CADDY_ID})."
+  fi
+  echo "[aerofleet] /var/lib/caddy is already bind-mounted to $${DATA_MOUNT}/caddy."
+elif [ -d /var/lib/caddy ]; then
+  if [ -n "$(ls -A /var/lib/caddy)" ]; then
+    echo "[aerofleet] Copying /var/lib/caddy -> $${DATA_MOUNT}/caddy (no overwrite)."
+    CP_HELP="$(cp --help 2>&1 || true)"
+    case "$${CP_HELP}" in
+      *--update=*)
+        cp -a --update=none /var/lib/caddy/. "$${DATA_MOUNT}/caddy/"
+        ;;
+      *)
+        cp -an /var/lib/caddy/. "$${DATA_MOUNT}/caddy/"
+        ;;
+    esac
+    BACKUP_DIR="/var/lib/caddy.pre-bind.$(date -u +%Y%m%dT%H%M%SZ)"
+    if [ -e "$${BACKUP_DIR}" ]; then
+      die "Backup path $${BACKUP_DIR} already exists; refusing to overwrite."
+    fi
+    mv /var/lib/caddy "$${BACKUP_DIR}"
+    echo "[aerofleet] Moved previous /var/lib/caddy directory to $${BACKUP_DIR} (no data deleted)."
+    install -d -o caddy -g caddy -m 0750 /var/lib/caddy
+  else
+    chown caddy:caddy /var/lib/caddy
+    chmod 0750 /var/lib/caddy
+  fi
+elif [ -e /var/lib/caddy ]; then
+  die "/var/lib/caddy exists and is not a directory or symlink; refusing to modify."
+else
+  install -d -o caddy -g caddy -m 0750 /var/lib/caddy
+fi
+
 chown -R caddy:caddy "$${DATA_MOUNT}/caddy"
-ln -sfn "$${DATA_MOUNT}/caddy" /var/lib/caddy
+chmod 0750 "$${DATA_MOUNT}/caddy"
+
+ensure_fstab_entry "$${DATA_MOUNT}/caddy" "/var/lib/caddy" "none" "bind,nofail,x-systemd.requires-mounts-for=$${DATA_MOUNT}" "0" "0"
+
+install -d -o root -g root -m 0755 /etc/systemd/system/caddy.service.d
+cat > /etc/systemd/system/caddy.service.d/10-aerofleet-storage.conf <<EOF
+[Unit]
+RequiresMountsFor=$${DATA_MOUNT} /var/lib/caddy
+AssertPathIsMountPoint=$${DATA_MOUNT}
+AssertPathIsMountPoint=/var/lib/caddy
+EOF
+chown root:root /etc/systemd/system/caddy.service.d/10-aerofleet-storage.conf
+chmod 0644 /etc/systemd/system/caddy.service.d/10-aerofleet-storage.conf
+systemctl daemon-reload
+
+if ! mountpoint -q /var/lib/caddy; then
+  if ! mount /var/lib/caddy; then
+    die "Failed to bind-mount $${DATA_MOUNT}/caddy onto /var/lib/caddy."
+  fi
+fi
+
+if ! mountpoint -q /var/lib/caddy; then
+  die "/var/lib/caddy is not a mountpoint after mount; refusing to start Caddy."
+fi
+CADDY_ID="$(stat -c '%d:%i' /var/lib/caddy)"
+DATA_CADDY_ID="$(stat -c '%d:%i' "$${DATA_MOUNT}/caddy")"
+if [ "$${CADDY_ID}" != "$${DATA_CADDY_ID}" ]; then
+  die "/var/lib/caddy inode mismatch ($${CADDY_ID} != $${DATA_CADDY_ID})."
+fi
 
 cat > /etc/caddy/Caddyfile <<EOF
 {
@@ -162,69 +524,80 @@ $${DOMAIN_NAME} {
 EOF
 
 caddy validate --config /etc/caddy/Caddyfile
-systemctl enable caddy
-systemctl restart caddy
-
-# 6. Clone AeroFleet repository (no secrets required or stored)
-if [ ! -d "$${APP_DIR}/.git" ]; then
-  git clone --branch "$${APP_GIT_REF}" --depth 1 "$${APP_REPO_URL}" "$${APP_DIR}"
+# Keep Caddy stopped and disabled until DNS is configured and deploy.sh has AeroFleet
+# healthy on 127.0.0.1:8080; deploy.sh enables and starts/reloads Caddy on success.
+systemctl disable caddy
+if systemctl is-active --quiet caddy; then
+  systemctl stop caddy
 fi
+echo "[aerofleet] Caddy configured (stopped/disabled until deploy.sh)."
+
+# 6. Fetch and check out the exact immutable AeroFleet commit (detached HEAD)
+record_stage "6-git-checkout"
+if ! [[ "$${APP_GIT_REF}" =~ ^[0-9a-f]{40}$ ]]; then
+  die "app_git_ref must be a full 40-character lowercase hex commit SHA, got: $${APP_GIT_REF}"
+fi
+
+bootstrap_git() {
+  if id ubuntu >/dev/null 2>&1; then
+    sudo -u ubuntu git -C "$${APP_DIR}" "$@"
+  else
+    git -c safe.directory="$${APP_DIR}" -C "$${APP_DIR}" "$@"
+  fi
+}
+
+mkdir -p "$${APP_DIR}"
+# Ensure ownership before any Git command runs so partial failures never leave root-owned .git metadata.
 if id ubuntu >/dev/null 2>&1; then
   chown -R ubuntu:ubuntu "$${APP_DIR}"
 fi
 
-# 7. Write deployment helper script (validates .env.prod permissions & placeholders)
+if [ ! -d "$${APP_DIR}/.git" ]; then
+  bootstrap_git init
+  bootstrap_git remote add origin "$${APP_REPO_URL}"
+else
+  CURRENT_ORIGIN="$(bootstrap_git remote get-url origin 2>/dev/null || true)"
+  if [ "$${CURRENT_ORIGIN}" != "$${APP_REPO_URL}" ]; then
+    bootstrap_git remote set-url origin "$${APP_REPO_URL}"
+  fi
+fi
+
+CURRENT_HEAD="$(bootstrap_git rev-parse HEAD 2>/dev/null || true)"
+if [ "$${CURRENT_HEAD}" != "$${APP_GIT_REF}" ]; then
+  if ! bootstrap_git fetch --depth 1 origin "$${APP_GIT_REF}"; then
+    die "Failed to fetch commit $${APP_GIT_REF} from $${APP_REPO_URL}."
+  fi
+
+  FETCHED_SHA="$(bootstrap_git rev-parse FETCH_HEAD)"
+  if [ "$${FETCHED_SHA}" != "$${APP_GIT_REF}" ]; then
+    die "Fetched commit ($${FETCHED_SHA}) does not match requested SHA ($${APP_GIT_REF})."
+  fi
+
+  if ! bootstrap_git checkout --detach "$${FETCHED_SHA}"; then
+    die "Failed to check out commit $${FETCHED_SHA} in detached HEAD mode."
+  fi
+fi
+
+CHECKED_OUT_SHA="$(bootstrap_git rev-parse HEAD)"
+if [ "$${CHECKED_OUT_SHA}" != "$${APP_GIT_REF}" ]; then
+  die "HEAD $${CHECKED_OUT_SHA} != $${APP_GIT_REF}."
+fi
+if bootstrap_git symbolic-ref -q HEAD >/dev/null 2>&1; then
+  die "$${APP_DIR} must be in detached HEAD mode, not on a branch."
+fi
+
+TMP_TARGET_SHA="$(mktemp "$${APP_ROOT}/.target_sha.XXXXXX")"
+printf '%s\n' "$${APP_GIT_REF}" > "$${TMP_TARGET_SHA}"
+chmod 0644 "$${TMP_TARGET_SHA}"
+mv -f "$${TMP_TARGET_SHA}" "$${APP_ROOT}/target_sha"
+echo "[aerofleet] Verified immutable detached HEAD checkout at $${CHECKED_OUT_SHA}"
+
+# 7. Install embedded deploy.sh (versioned at infra/deploy/deploy.sh; outside /opt/aerofleet/app)
+record_stage "7-deploy-script"
 cat > "$${APP_ROOT}/deploy.sh" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-
-APP_ROOT="/opt/aerofleet"
-APP_DIR="$${APP_ROOT}/app"
-ENV_FILE="$${APP_ROOT}/.env.prod"
-
-if [ ! -f "$${ENV_FILE}" ]; then
-  echo "ERROR: Missing $${ENV_FILE}. Copy .env.prod.example, populate strong secrets, and chmod 600." >&2
-  exit 1
-fi
-
-PERMS="$(stat -c '%a' "$${ENV_FILE}")"
-if [ "$${PERMS}" != "600" ] && [ "$${PERMS}" != "400" ]; then
-  echo "ERROR: $${ENV_FILE} permissions are $${PERMS}; run: sudo chmod 600 $${ENV_FILE}" >&2
-  exit 1
-fi
-
-if grep -q 'CHANGE_ME' "$${ENV_FILE}"; then
-  echo "ERROR: $${ENV_FILE} still contains CHANGE_ME placeholders." >&2
-  exit 1
-fi
-
-if [ "$${1:-}" = "--pull" ]; then
-  if id ubuntu >/dev/null 2>&1; then
-    sudo -u ubuntu git -C "$${APP_DIR}" pull --ff-only
-  else
-    git -c safe.directory="$${APP_DIR}" -C "$${APP_DIR}" pull --ff-only
-  fi
-fi
-
-docker compose \
-  --env-file "$${ENV_FILE}" \
-  -f "$${APP_DIR}/docker-compose.yml" \
-  -f "$${APP_DIR}/docker-compose.prod.yml" \
-  up -d --build --remove-orphans
-
-echo "Waiting for Nginx (/healthz) and FastAPI (/api/v1/health/ready)..."
-for i in $(seq 1 30); do
-  if curl -fsS http://127.0.0.1:8080/healthz >/dev/null \
-    && curl -fsS http://127.0.0.1:8080/api/v1/health/ready >/dev/null; then
-    echo "AeroFleet is healthy on 127.0.0.1:8080 behind Caddy HTTPS."
-    exit 0
-  fi
-  sleep 3
-done
-
-echo "ERROR: Health probes did not succeed within 90s." >&2
-exit 1
+${deploy_sh}
 EOF
-
+chown root:root "$${APP_ROOT}/deploy.sh"
 chmod 0750 "$${APP_ROOT}/deploy.sh"
-echo "[aerofleet] Bootstrap complete. Upload $${APP_ROOT}/.env.prod (chmod 600) and run: sudo $${APP_ROOT}/deploy.sh"
+printf 'stage=complete\nstatus=complete\ncommit=%s\nupdated_at=%s\n' "$${CHECKED_OUT_SHA}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$${BOOTSTRAP_STATUS_FILE}"
+echo "[aerofleet] Bootstrap complete ($${CHECKED_OUT_SHA}). Upload $${APP_ROOT}/.env.prod (0600) and run: sudo $${APP_ROOT}/deploy.sh"

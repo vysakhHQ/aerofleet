@@ -63,11 +63,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     resolved_settings = settings if settings is not None else get_settings()
     configure_logging(resolved_settings.log_level)
 
+    docs_enabled = resolved_settings.app_env in {"development", "test"}
     app = FastAPI(
         title=resolved_settings.app_name,
         version="0.1.0",
         debug=resolved_settings.debug,
         lifespan=lifespan,
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
     )
     app.state.broadcaster = TelemetryBroadcaster()
     app.state.settings = resolved_settings

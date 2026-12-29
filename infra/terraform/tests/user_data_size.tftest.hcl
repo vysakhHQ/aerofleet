@@ -1,0 +1,75 @@
+mock_provider "aws" {}
+
+override_data {
+  target = data.aws_availability_zones.available
+  values = {
+    names = ["us-east-1a", "us-east-1b"]
+  }
+}
+
+override_data {
+  target = data.aws_iam_policy_document.ec2_assume_role
+  values = {
+    json = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}"
+  }
+}
+
+override_data {
+  target = data.aws_ami.ubuntu_24_04
+  values = {
+    id = "ami-00000000000000001"
+  }
+}
+
+variables {
+  aws_region          = "us-east-1"
+  availability_zone   = "us-east-1a"
+  domain_name         = "aerofleet.example.com"
+  acme_email          = "ops@example.com"
+  app_repo_url        = "https://github.com/vysakhHQ/aerofleet.git"
+  app_git_ref         = "59e4ab201234567890abcdef1234567890abcdef"
+  swap_size_gb        = 2
+  budget_alert_emails = ["ops@example.com"]
+}
+
+run "representative_user_data_within_ec2_limit" {
+  command = apply
+
+  assert {
+    condition     = aws_instance.app.user_data_base64 == local.rendered_user_data_base64
+    error_message = "Expected aws_instance.app.user_data_base64 to reuse local.rendered_user_data_base64."
+  }
+
+  assert {
+    condition     = local.user_data_gzip_bytes > 0 && local.user_data_gzip_bytes <= 14336
+    error_message = "Expected representative gzip user_data payload (${local.user_data_gzip_bytes} bytes) to keep at least 2 KiB headroom below EC2's 16,384-byte limit (<= 14,336 bytes)."
+  }
+}
+
+run "non_repetitive_long_values_keep_2kib_headroom" {
+  command = apply
+
+  variables {
+    domain_name  = "prod-eu1-gateway-node-a7f2c9b4d8e1f0365294ab7cd3ef1209a8b7c6d5.telemetry-ingest-cluster-09x4m2p7q5r8s1t6u3v0w2y4z8.fleet-ops-platform-north-region-prod-01.aerofleet-cloud-systems.example.com"
+    acme_email   = "platform-infrastructure-reliability-oncall-alerts-eu-prod-93a7@fleet-management-control-plane-ops.aerofleet-cloud-systems.example.com"
+    app_repo_url = "https://github.com/aerofleet-autonomous-systems-engineering-org-global-platform/aerofleet-telemetry-backend-dashboard-deployment-monorepo-v2.git"
+    swap_size_gb = 8
+  }
+
+  assert {
+    condition     = local.user_data_gzip_bytes > 0 && local.user_data_gzip_bytes <= 14336
+    error_message = "Expected realistic non-repetitive long gzip user_data payload (${local.user_data_gzip_bytes} bytes) to keep at least 2 KiB headroom below EC2's 16,384-byte limit (<= 14,336 bytes)."
+  }
+}
+
+run "rejects_oversized_user_data_payload" {
+  command = plan
+
+  variables {
+    # Deterministic high-entropy URL pushes rendered gzip payload past 16,384 bytes
+    # without altering main.tf, deploy.sh, or user_data.sh.tftpl.
+    app_repo_url = "https://example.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.git"
+  }
+
+  expect_failures = [aws_instance.app]
+}

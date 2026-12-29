@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -83,6 +83,20 @@ class Settings(BaseSettings):
     def validate_database_url(cls, value: str) -> str:
         if not value.startswith("postgresql+asyncpg://"):
             raise ValueError("DATABASE_URL must use the postgresql+asyncpg:// scheme.")
+        if any(ch.isspace() or ord(ch) < 32 for ch in value):
+            raise ValueError("DATABASE_URL must not contain whitespace or control characters.")
+        parts = urlsplit(value)
+        try:
+            _ = parts.port
+        except ValueError as exc:
+            raise ValueError(
+                "DATABASE_URL has an invalid authority or port (URL-encode special characters "
+                "in credentials)."
+            ) from exc
+        if not parts.hostname:
+            raise ValueError("DATABASE_URL must include a hostname.")
+        if not parts.path.lstrip("/"):
+            raise ValueError("DATABASE_URL must include a database name.")
         return value
 
     @field_validator("test_database_url")
@@ -212,12 +226,40 @@ class Settings(BaseSettings):
             raise ValueError("ALERT_CRITICAL_BATTERY_PCT must be less than ALERT_LOW_BATTERY_PCT.")
 
         if self.app_env in {"production", "staging"}:
-            if "CHANGE_ME" in pepper.upper():
+            if any(marker in pepper.upper() for marker in ("CHANGE_ME", "REPLACE_ME")):
                 raise ValueError("API_KEY_PEPPER must not use a placeholder value.")
-            if "CHANGE_ME" in jwt_secret.upper():
+            if any(marker in jwt_secret.upper() for marker in ("CHANGE_ME", "REPLACE_ME")):
                 raise ValueError("JWT_SECRET_KEY must not use a placeholder value.")
-            if "CHANGE_ME" in self.database_url.upper():
+            if any(marker in self.database_url.upper() for marker in ("CHANGE_ME", "REPLACE_ME")):
                 raise ValueError("DATABASE_URL must not use a placeholder value.")
+            db_parts = urlsplit(self.database_url)
+            if not db_parts.username or not db_parts.password:
+                raise ValueError(
+                    "DATABASE_URL must include non-empty username and password in "
+                    "staging/production."
+                )
+            decoded_db_password = unquote(db_parts.password).strip().lower()
+            weak_passwords = {
+                "password",
+                "postgres",
+                "aerofleet",
+                "changeme",
+                "secret",
+                "admin",
+                "root",
+                "123456",
+                "test",
+            }
+            if decoded_db_password in weak_passwords or any(
+                marker in decoded_db_password.upper() for marker in ("CHANGE_ME", "REPLACE_ME")
+            ):
+                raise ValueError("DATABASE_URL must not use a placeholder or default password.")
+            for origin in self.cors_allowed_origins:
+                upper_origin = origin.upper()
+                if any(
+                    marker in upper_origin for marker in ("CHANGE_ME", "REPLACE_ME", "YOUR_DOMAIN")
+                ):
+                    raise ValueError("CORS_ALLOWED_ORIGINS must not use a placeholder value.")
             if self.auth_cookie_secure is False:
                 raise ValueError("AUTH_COOKIE_SECURE must be true in staging/production.")
 

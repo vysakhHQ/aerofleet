@@ -24,7 +24,7 @@ AeroFleet addresses this with a single, modular codebase covering the full path 
 - **Live fleet dashboard:** React + TypeScript + Vite + Tailwind CSS UI featuring authentication views, fleet overview, interactive React Leaflet / OpenStreetMap map, Recharts time-series charts with bounded retention, staleness indicators, resilient WebSocket reconnection, and live alerts panel.
 - **Five-drone Python simulator:** Standalone `asyncio` client (`simulator/`) flying five concurrent bounded missions (`orbit`, `figure_eight`, `corridor`, `hover_drift`, `perimeter`) with fault isolation, bounded exponential backoff, and secret-redacted logging.
 - **PX4 SITL + MAVLink bridge:** Standalone `pymavlink` bridge (`px4/`) with independent receiver and publisher tasks, PX4 custom-mode decoding, GPS/battery freshness checks, wraparound/reboot handling, and verified live SITL ingestion.
-- **Containerization, CI & IaC:** Multi-stage non-root Docker builds, dev/prod Compose overlays, a 5-job SHA-pinned GitHub Actions CI pipeline, reproducible local load-testing (`5–500` drones), and validated AWS EC2 Terraform code.
+- **Containerization, CI & IaC:** Multi-stage non-root Docker builds, dev/prod Compose overlays, a 7-job SHA-pinned GitHub Actions CI pipeline, reproducible local load-testing (`5–500` drones), and validated AWS EC2 Terraform code.
 
 ---
 
@@ -82,7 +82,7 @@ flowchart LR
 | **Simulator** | Python 3.13, `asyncio`, `httpx`, Pydantic v2 (`simulator/`, isolated `.venv`) |
 | **PX4 / MAVLink** | Python 3.13, `pymavlink==2.4.50`, `httpx`, Pydantic v2 (`px4/`, isolated `.venv`), PX4 SITL + Gazebo Harmonic (`gz_x500`) |
 | **Containers** | Docker (multi-stage non-root images), Docker Compose (`docker-compose.yml`, `.dev.yml`, `.prod.yml`), Nginx (`nginxinc/nginx-unprivileged:1.27-alpine`) |
-| **CI/CD** | GitHub Actions (5 parallel jobs, SHA-pinned actions, BuildKit GHA cache, `postgres:17-alpine` service) |
+| **CI/CD** | GitHub Actions (7 parallel jobs, SHA-pinned actions, BuildKit GHA cache, `postgres:17-alpine` service, Terraform `1.17.3`, ShellCheck) |
 | **Infrastructure (IaC)** | Terraform (`>= 1.10, < 2.0`), `hashicorp/aws` `6.75.0` (locked), Caddy (Let's Encrypt HTTPS), AWS Budgets |
 | **Testing & Quality** | `pytest`, `pytest-asyncio`, `httpx.MockTransport`, Vitest + Testing Library, Ruff, ESLint, `tsc -b --noEmit` |
 | **Load Testing** | Custom Python `asyncio` harness (`loadtest/loadtest.py`) using `httpx`, `websockets`, and `docker stats` / `psql` sampling |
@@ -268,9 +268,9 @@ Safety guards in `backend/app/core/config.py` fail startup if `API_KEY_PEPPER` o
 
 ## Testing & CI
 
-Continuous integration in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on `pull_request` (`main`), `push` (`main`), and `workflow_dispatch`, using read-only `GITHUB_TOKEN` permissions (`contents: read`), `persist-credentials: false`, concurrency cancellation for obsolete PR runs, SHA-pinned official actions, and zero repository secrets.
+Continuous integration in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on `pull_request` (`main`), `push` (`main`), and `workflow_dispatch`, using read-only `GITHUB_TOKEN` permissions (`contents: read`), `persist-credentials: false`, concurrency cancellation for obsolete PR runs, SHA-pinned official actions, and zero repository secrets. CI validates code, containers, deployment scripts, and mocked Terraform configuration only; it **does not deploy to AWS** or require cloud credentials. *(Note: the updated 7-job workflow has been validated locally only and has not yet been pushed or run on GitHub Actions.)*
 
-### Five Parallel CI Jobs (`ubuntu-latest`)
+### Seven Parallel CI Jobs (`ubuntu-latest`)
 
 | Job | Runtime / Services | Checks Executed |
 | --- | --- | --- |
@@ -279,8 +279,10 @@ Continuous integration in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
 | **`px4`** | Python 3.13 (full checkout for `backend/app/schemas/telemetry.py`) | Locked install, `pip check`, `ruff check .`, `ruff format --check .`, `pytest -v` |
 | **`frontend`** | Node.js 24 | `npm ci`, `npm run lint`, `npm run typecheck`, `npm test -- --run`, `npm run build` |
 | **`docker`** | Docker Buildx (GHA cache, `ignore-error=true`) | `docker compose config --quiet` (dev and prod with synthetic vars) + build-only validation of `backend` (`target: runtime`) and `frontend` (`target: prod`) with zero secret build args and no registry push |
+| **`terraform`** | Terraform `1.17.3` (`hashicorp/setup-terraform`, `terraform_wrapper: false`) | `terraform fmt -check -recursive -diff`, `terraform init -backend=false -lockfile=readonly -input=false -no-color`, `terraform validate -no-color`, `terraform test -no-color` (mocked provider, no AWS calls) |
+| **`deploy-script`** | Python 3.13 + Terraform `1.17.3` + ShellCheck | `bash -n infra/deploy/deploy.sh`; renders `user_data` in `$RUNNER_TEMP` (verifying gzip headroom `<= 14,336` B, embedded `deploy.sh` parity, and `bash -n` for `representative` and `non_repetitive_long`); guaranteed `shellcheck --severity=warning` on `infra/deploy/deploy.sh` and the rendered bootstrap; `python -m unittest discover -s infra/deploy/tests -v` |
 
-All five jobs are configured as required status checks on `main`.
+The original five jobs (`backend`, `simulator`, `px4`, `frontend`, `docker`) were configured as required status checks on `main`; add `terraform` and `deploy-script` to branch protection once this updated workflow runs on GitHub.
 
 ### Local Verification Commands
 
@@ -368,7 +370,7 @@ See [`infra/terraform/README.md`](infra/terraform/README.md) for prerequisites, 
 
 ```text
 aerofleet/
-├── .github/workflows/ci.yml        # 5-job parallel SHA-pinned CI workflow
+├── .github/workflows/ci.yml        # 7-job parallel SHA-pinned CI workflow
 ├── .env.example                    # Local development env template
 ├── .env.prod.example               # Production Compose env template
 ├── docker-compose.yml              # Base stack (db, migrate, backend, frontend)

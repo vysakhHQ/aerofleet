@@ -1,8 +1,13 @@
 # Copy to terraform.tfvars and replace all placeholder values.
 # NEVER commit terraform.tfvars, *.tfstate, or real credentials/emails/keys.
 
-aws_region  = "us-east-1"
-environment = "production"
+aws_region = "us-east-1"
+# Required: explicit Availability Zone inside aws_region (NO default).
+# Choose an available AZ that supports your instance_type in your account/region:
+#   aws ec2 describe-availability-zones --region us-east-1 --filters Name=state,Values=available --query "AvailabilityZones[].ZoneName" --output table
+#   aws ec2 describe-instance-type-offerings --region us-east-1 --location-type availability-zone --filters Name=instance-type,Values=t3.small --query "InstanceTypeOfferings[].Location" --output table
+availability_zone = "CHANGE_ME_AVAILABILITY_ZONE"
+environment       = "production"
 
 # Low-cost x86_64 EC2 sizing (t3.small = 2 vCPU, 2 GiB RAM)
 instance_type       = "t3.small"
@@ -10,19 +15,21 @@ root_volume_size_gb = 30
 data_volume_size_gb = 20
 swap_size_gb        = 2
 
-# Restrict SSH strictly to your public IP (/32 recommended). Set enable_ssh = false to use SSM only.
-enable_ssh     = true
-admin_ssh_cidr = "203.0.113.10/32"
-# Optional OpenSSH PUBLIC key (never paste a private key)
+# Default access model: AWS SSM Session Manager only (no port 22 ingress).
+# To opt into SSH explicitly, set enable_ssh = true AND provide BOTH a restricted
+# IPv4 CIDR (/32 recommended; 0.0.0.0/0 rejected) and an OpenSSH PUBLIC key.
+enable_ssh     = false
+admin_ssh_cidr = ""
 ssh_public_key = ""
 
 # DNS hostname pointed at the Elastic IP output after terraform apply
 domain_name = "CHANGE_ME_aerofleet.example.com"
 acme_email  = "CHANGE_ME_ops@example.com"
 
-# Repository source cloned into /opt/aerofleet/app on bootstrap
+# Repository source and immutable commit SHA deployed to /opt/aerofleet/app
+# Replace with an exact full 40-character lowercase Git commit SHA (no branch names or tags)
 app_repo_url = "https://github.com/vysakhHQ/aerofleet.git"
-app_git_ref  = "main"
+app_git_ref  = "CHANGE_ME_FULL_40_CHAR_COMMIT_SHA"
 
 # Monthly AWS Budgets alert threshold (notification only, NOT a hard spending cap;
 # alerts at 80% actual, 100% actual, and 100% forecasted)
