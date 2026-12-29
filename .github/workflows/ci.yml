@@ -304,3 +304,189 @@ jobs:
           provenance: false
           cache-from: type=gha,scope=frontend
           cache-to: type=gha,mode=max,scope=frontend,ignore-error=true
+
+  terraform:
+    name: terraform
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: infra/terraform
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Terraform 1.17.3
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.17.3"
+          terraform_wrapper: false
+
+      - name: Check formatting
+        run: terraform fmt -check -recursive -diff
+
+      - name: Initialize without backend (read-only lockfile)
+        run: terraform init -backend=false -lockfile=readonly -input=false -no-color
+
+      - name: Validate configuration
+        run: terraform validate -no-color
+
+      - name: Run Terraform tests (mocked provider, no AWS calls)
+        run: terraform test -no-color
+
+  deploy-script:
+    name: deploy-script
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Set up Terraform 1.17.3
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.17.3"
+          terraform_wrapper: false
+
+      - name: Check standalone deploy script syntax
+        run: bash -n infra/deploy/deploy.sh
+
+      - name: Render user-data, verify gzip headroom, and check embedded syntax
+        run: |
+          python - <<'PY'
+          import base64
+          import gzip
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          repo = Path.cwd()
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+          with tempfile.TemporaryDirectory(prefix="af_ci_ud_") as tmp_str:
+              tmp = Path(tmp_str)
+              tf_dir = tmp / "infra" / "terraform"
+              dep_dir = tmp / "infra" / "deploy"
+              shutil.copytree(repo / "infra" / "terraform", tf_dir)
+              shutil.copytree(repo / "infra" / "deploy", dep_dir)
+
+              main_tf = tf_dir / "main.tf"
+              content = main_tf.read_text(encoding="utf-8")
+              needle = "data_volume_id = aws_ebs_volume.data.id"
+              assert needle in content, "Expected data_volume_id reference in main.tf"
+              main_tf.write_text(
+                  content.replace(needle, 'data_volume_id = "vol-0123456789abcdef0"', 1),
+                  encoding="utf-8",
+              )
+
+              subprocess.run(
+                  [
+                      "terraform",
+                      "init",
+                      "-backend=false",
+                      "-lockfile=readonly",
+                      "-input=false",
+                      "-no-color",
+                  ],
+                  cwd=tf_dir,
+                  check=True,
+              )
+
+              scenarios = {
+                  "representative": {
+                      "aws_region": "eu-north-1",
+                      "availability_zone": "eu-north-1a",
+                      "domain_name": "aerofleet.example.com",
+                      "acme_email": "ops@aerofleet.example.com",
+                      "app_repo_url": "https://github.com/vysakhHQ/aerofleet.git",
+                      "app_git_ref": "a7e60bebac50909a1fdd81c85ad3f739a0e9c587",
+                      "swap_size_gb": 2,
+                      "budget_alert_emails": ["ops@example.com"],
+                  },
+                  "non_repetitive_long": {
+                      "aws_region": "eu-north-1",
+                      "availability_zone": "eu-north-1a",
+                      "domain_name": "prod-eu1-gateway-node-a7f2c9b4d8e1f0365294ab7cd3ef1209a8b7c6d5.telemetry-ingest-cluster-09x4m2p7q5r8s1t6u3v0w2y4z8.fleet-ops-platform-north-region-prod-01.aerofleet-cloud-systems.example.com",
+                      "acme_email": "platform-infrastructure-reliability-oncall-alerts-eu-prod-93a7@fleet-management-control-plane-ops.aerofleet-cloud-systems.example.com",
+                      "app_repo_url": "https://github.com/aerofleet-autonomous-systems-engineering-org-global-platform/aerofleet-telemetry-backend-dashboard-deployment-monorepo-v2.git",
+                      "app_git_ref": "a7e60bebac50909a1fdd81c85ad3f739a0e9c587",
+                      "swap_size_gb": 8,
+                      "budget_alert_emails": ["ops@example.com"],
+                  },
+              }
+
+              for name, vdict in scenarios.items():
+                  vp = tf_dir / f"{name}.tfvars.json"
+                  vp.write_text(json.dumps(vdict), encoding="utf-8")
+
+                  def tf_eval(expr: str, var_file: Path = vp) -> object:
+                      proc = subprocess.run(
+                          ["terraform", "console", f"-var-file={var_file.name}", "-no-color"],
+                          cwd=tf_dir,
+                          input=expr + "\n",
+                          capture_output=True,
+                          text=True,
+                          check=True,
+                      )
+                      val = json.loads(proc.stdout.strip())
+                      if isinstance(val, str) and val.startswith('"'):
+                          val = json.loads(val)
+                      return val
+
+                  raw_c = str(tf_eval("jsonencode(local.rendered_user_data_compact)"))
+                  dep_c = str(tf_eval("jsonencode(local.deploy_sh_compact)"))
+                  b64 = str(tf_eval("jsonencode(local.rendered_user_data_base64)"))
+                  hcl_sz = int(str(tf_eval("jsonencode(local.user_data_gzip_bytes)")))
+                  gz = base64.b64decode(b64)
+                  assert gzip.decompress(gz).decode("utf-8") == raw_c
+                  assert len(gz) == hcl_sz
+                  assert len(gz) <= 14336, f"{name}: {len(gz)} bytes exceeds 14,336-byte headroom target"
+                  print(f"{name}: go_gzip={len(gz)} hcl_calc={hcl_sz} headroom_16k={16384 - len(gz)}")
+
+                  match = re.search(
+                      r"cat > \"\$\{APP_ROOT\}/deploy\.sh\" <<'EOF'\n(.*?)\nEOF\n",
+                      raw_c,
+                      re.S,
+                  )
+                  assert match and match.group(1) == dep_c
+                  assert "$${" not in match.group(1)
+
+                  boot_p = tmp / f"{name}_boot.sh"
+                  dep_p = tmp / f"{name}_dep.sh"
+                  boot_p.write_text(raw_c + "\n", encoding="utf-8")
+                  dep_p.write_text(match.group(1) + "\n", encoding="utf-8")
+                  subprocess.run(["bash", "-n", str(boot_p)], check=True)
+                  subprocess.run(["bash", "-n", str(dep_p)], check=True)
+                  if name == "representative":
+                      (runner_temp / "rendered_bootstrap.sh").write_text(
+                          raw_c + "\n", encoding="utf-8"
+                      )
+          PY
+
+      - name: Ensure ShellCheck is available
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get -o DPkg::Lock::Timeout=60 -o Acquire::Retries=3 update
+            sudo apt-get -o DPkg::Lock::Timeout=60 -o Acquire::Retries=3 install -y --no-install-recommends shellcheck
+          fi
+          shellcheck --version
+
+      - name: Run ShellCheck on deploy script and rendered bootstrap
+        run: shellcheck --severity=warning infra/deploy/deploy.sh "$RUNNER_TEMP/rendered_bootstrap.sh"
+
+      - name: Run deploy and bootstrap regression tests
+        run: |
+          AEROFLEET_RENDERED_BOOTSTRAP="$RUNNER_TEMP/rendered_bootstrap.sh" \
+            python -m unittest discover -s infra/deploy/tests -v
