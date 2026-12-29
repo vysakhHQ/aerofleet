@@ -229,6 +229,18 @@ resource "aws_instance" "app" {
   key_name               = var.enable_ssh && trimspace(var.ssh_public_key) != "" ? aws_key_pair.admin[0].key_name : null
   ebs_optimized          = true
 
+  dynamic "credit_specification" {
+    for_each = (
+      startswith(var.instance_type, "t2.") ||
+      startswith(var.instance_type, "t3.") ||
+      startswith(var.instance_type, "t3a.")
+    ) ? [1] : []
+
+    content {
+      cpu_credits = "standard"
+    }
+  }
+
   metadata_options {
     http_endpoint               = "enabled"
     http_tokens                 = "required" # Enforce IMDSv2
