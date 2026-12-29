@@ -256,7 +256,7 @@ validate_env_prod() {
   local has_db_mem=0 has_migrate_mem=0 has_backend_mem=0 has_frontend_mem=0
   local pepper_nw jwt_nw cors_item cors_count=0
   local -a cors_items
-  local hostport host port label label_count total_steady_bytes
+  local hostport host port label_count total_steady_bytes
   local PARSED_MEM_BYTES=0 db_bytes migrate_bytes backend_bytes frontend_bytes
 
   parse_mem_bytes() {
@@ -702,7 +702,7 @@ fi
 set_stage "health-checks"
 echo "Waiting for /healthz and /api/v1/health/ready..."
 HEALTHY=0
-for i in $(seq 1 30); do
+for _ in $(seq 1 30); do
   if curl -fsS http://127.0.0.1:8080/healthz >/dev/null \
     && curl -fsS http://127.0.0.1:8080/api/v1/health/ready >/dev/null; then
     HEALTHY=1

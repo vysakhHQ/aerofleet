@@ -248,7 +248,7 @@ ensure_fstab_entry() {
 
 VOL_SERIAL="$${DATA_VOLUME_ID//-/}"
 DATA_DEVICE=""
-for attempt in $(seq 1 60); do
+for _ in $(seq 1 60); do
   for candidate in \
     "/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_$${VOL_SERIAL}" \
     "/dev/xvdf" \
