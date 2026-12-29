@@ -11,6 +11,7 @@ Run:
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import os
 import re
 import shutil
@@ -909,6 +910,156 @@ class DeployScriptRegressionTests(unittest.TestCase):
                 assert os.listdir(sb.data_mount / "backups") == ["preexisting.dump"]
                 assert (sb.app_root / "target_sha").read_text(encoding="utf-8").strip() == SHA_OLD
             items.append((label, _sig))
+
+        self._run_parallel(items)
+
+    def test_backup_retention(self) -> None:
+        def write_valid_pair(bdir: Path, name: str, payload: bytes) -> tuple[Path, Path]:
+            dump_p = bdir / name
+            ck_p = bdir / f"{name}.sha256"
+            dump_p.write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+            ck_p.write_text(f"{digest}  {name}\n", encoding="utf-8", newline="\n")
+            return dump_p, ck_p
+
+        def use_real_sha256(sb: Sandbox) -> None:
+            write_exec(
+                sb.mockbin / "sha256sum",
+                '#!/usr/bin/env bash\nPATH="${ORIG_PATH}" exec sha256sum "$@"\n',
+            )
+
+        def seed_prior_pairs(bdir: Path) -> list[str]:
+            names = [
+                f"aerofleet_premig_2026010{d}T120000Z_{SHA_OLD[:12]}.dump"
+                for d in range(1, 8)
+            ]
+            # Insert one collision-suffixed valid pair between day 3 and day 4.
+            names.append(f"aerofleet_premig_20260103T120000Z_9999_{SHA_OLD[:12]}.dump")
+            for idx, nm in enumerate(names):
+                write_valid_pair(bdir, nm, f"VALID_DUMP_{idx}".encode("ascii"))
+            return sorted(names, reverse=True)
+
+        def _retains_newest_5_plus_current_and_preserves_other_files() -> None:
+            sb = Sandbox(self._tmp, self.deploy_compact)
+            use_real_sha256(sb)
+            bdir = sb.data_mount / "backups"
+            prior_desc = seed_prior_pairs(bdir)
+            keep_prior = prior_desc[:5]
+            drop_prior = prior_desc[5:]
+
+            # Manual, unrelated, and incomplete/invalid files that must never be pruned.
+            kept_special: list[str] = []
+            manual_d, manual_c = write_valid_pair(
+                bdir, f"aerofleet_20250101T000000Z_{SHA_OLD[:12]}.dump", b"MANUAL"
+            )
+            kept_special += [manual_d.name, manual_c.name]
+            unrel = bdir / "preexisting.dump"
+            unrel.write_text("KEEP", encoding="utf-8")
+            kept_special.append(unrel.name)
+            bad_name_d, bad_name_c = write_valid_pair(
+                bdir, "aerofleet_premig_manual_note.dump", b"BADNAME"
+            )
+            kept_special += [bad_name_d.name, bad_name_c.name]
+            missing_ck = bdir / f"aerofleet_premig_20250102T000000Z_{SHA_OLD[:12]}.dump"
+            missing_ck.write_bytes(b"NO_SIDECAR")
+            kept_special.append(missing_ck.name)
+            empty_d = bdir / f"aerofleet_premig_20250103T000000Z_{SHA_OLD[:12]}.dump"
+            empty_d.write_bytes(b"")
+            empty_ck = bdir / f"{empty_d.name}.sha256"
+            empty_ck.write_text(f"{'a' * 64}  {empty_d.name}\n", encoding="utf-8")
+            kept_special += [empty_d.name, empty_ck.name]
+            bad_fmt_d = bdir / f"aerofleet_premig_20250104T000000Z_{SHA_OLD[:12]}.dump"
+            bad_fmt_d.write_bytes(b"BAD_FMT")
+            bad_fmt_ck = bdir / f"{bad_fmt_d.name}.sha256"
+            bad_fmt_ck.write_text("not-a-valid-sha256-line\n", encoding="utf-8")
+            kept_special += [bad_fmt_d.name, bad_fmt_ck.name]
+            corrupt_d, corrupt_c = write_valid_pair(
+                bdir, f"aerofleet_premig_20250105T000000Z_{SHA_OLD[:12]}.dump", b"GOOD"
+            )
+            corrupt_d.write_bytes(b"TAMPERED")
+            kept_special += [corrupt_d.name, corrupt_c.name]
+
+            res = sb.run(["--sha", SHA_NEW], {"MOCK_DB_REVS": "0001_init"})
+            assert res.returncode == 0, res.stderr
+            st = status_kv(sb.app_root)
+            assert st["status"] == "complete" and st["migrations_run"] == "1", st
+            cur_name = Path(from_posix(st["backup_file"])).name
+            assert (sb.app_root / "target_sha").read_text(encoding="utf-8").strip() == SHA_NEW
+
+            remaining = set(os.listdir(bdir))
+            expected_present = {cur_name, f"{cur_name}.sha256", *kept_special}
+            for nm in keep_prior:
+                expected_present.update((nm, f"{nm}.sha256"))
+            assert remaining == expected_present, (
+                f"mismatch: extra={sorted(remaining - expected_present)} "
+                f"missing={sorted(expected_present - remaining)}"
+            )
+            for nm in drop_prior:
+                assert nm not in remaining and f"{nm}.sha256" not in remaining
+            sb.assert_no_secrets(res, "retains_newest_5_plus_current")
+
+        def _no_prune_when_no_migrations() -> None:
+            sb = Sandbox(self._tmp, self.deploy_compact)
+            use_real_sha256(sb)
+            bdir = sb.data_mount / "backups"
+            prior_desc = seed_prior_pairs(bdir)
+            before = sorted(os.listdir(bdir))
+            res = sb.run(["--sha", SHA_NEW], {"MOCK_DB_REVS": "0002_next"})
+            assert res.returncode == 0, res.stderr
+            assert status_kv(sb.app_root)["migrations_run"] == "0"
+            assert sorted(os.listdir(bdir)) == before
+            assert len(prior_desc) == 8
+
+        def _no_prune_on_failed_stage(stage: str, env_over: dict[str, str]) -> None:
+            sb = Sandbox(self._tmp, self.deploy_compact)
+            use_real_sha256(sb)
+            bdir = sb.data_mount / "backups"
+            prior_desc = seed_prior_pairs(bdir)
+            res = sb.run(["--sha", SHA_NEW], {"MOCK_DB_REVS": "0001_init", **env_over})
+            assert res.returncode != 0, f"{stage} unexpectedly passed"
+            assert status_kv(sb.app_root)["stage"] == stage, status_kv(sb.app_root)
+            remaining = set(os.listdir(bdir))
+            for nm in prior_desc:
+                assert nm in remaining and f"{nm}.sha256" in remaining, f"{stage} pruned {nm}"
+
+        def _rm_error_is_non_fatal_and_preserves_sidecar_for_undeleted_dump() -> None:
+            sb = Sandbox(self._tmp, self.deploy_compact)
+            use_real_sha256(sb)
+            bdir = sb.data_mount / "backups"
+            prior_desc = seed_prior_pairs(bdir)
+            oldest = prior_desc[-1]
+            second_oldest = prior_desc[-2]
+            write_exec(
+                sb.mockbin / "rm",
+                "#!/usr/bin/env bash\n"
+                f'if [[ "$*" == *"{oldest}" ]] && [[ "$*" != *.sha256 ]]; then exit 1; fi\n'
+                'PATH="${ORIG_PATH}" exec rm "$@"\n',
+            )
+            res = sb.run(["--sha", SHA_NEW], {"MOCK_DB_REVS": "0001_init"})
+            assert res.returncode == 0, res.stderr
+            assert "WARNING: Failed to prune old backup:" in res.stderr, res.stderr
+            assert (sb.app_root / "target_sha").read_text(encoding="utf-8").strip() == SHA_NEW
+            assert status_kv(sb.app_root)["status"] == "complete"
+            remaining = set(os.listdir(bdir))
+            # Failed dump removal keeps its matching sidecar intact; other stale pairs still prune.
+            assert oldest in remaining and f"{oldest}.sha256" in remaining
+            assert second_oldest not in remaining and f"{second_oldest}.sha256" not in remaining
+
+        items: list[tuple[str, object]] = [
+            ("retains_5_plus_current_and_preserves_other", _retains_newest_5_plus_current_and_preserves_other_files),
+            ("no_prune_when_no_migrations", _no_prune_when_no_migrations),
+            ("rm_error_non_fatal", _rm_error_is_non_fatal_and_preserves_sidecar_for_undeleted_dump),
+        ]
+        for label, stage, env_over in (
+            ("fail_backup", "backup", {"MOCK_PGDUMP_FAIL": "1"}),
+            ("fail_stop_app", "stop-app", {"MOCK_STOP_FAIL": "1"}),
+            ("fail_migration", "migration", {"MOCK_MIGRATE_FAIL": "1"}),
+            ("fail_startup", "startup", {"MOCK_UP_FAIL": "1"}),
+            ("fail_health", "health-checks", {"MOCK_HEALTH_FAIL": "1"}),
+            ("fail_caddy", "caddy-activation", {"MOCK_CADDY_START_FAIL": "1"}),
+            ("fail_target_sha", "target-sha-update", {"MOCK_MKTEMP_TARGET_FAIL": "1"}),
+        ):
+            items.append((label, lambda s=stage, e=env_over: _no_prune_on_failed_stage(s, e)))
 
         self._run_parallel(items)
 

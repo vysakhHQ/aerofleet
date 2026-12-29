@@ -610,6 +610,41 @@ create_and_verify_premigration_backup() {
   echo "Verified backup: ${BACKUP_FILE} (same EBS volume; copy off-instance for DR)."
 }
 
+# Retain the 5 newest valid prior premigration pairs plus the current backup.
+prune_old_premig_backups() {
+  local keep_file="$1" keep_n=5 f base cksum line digest idx=0
+  local -a valid=()
+  local -a sorted=()
+  [ -d "${BACKUP_DIR}" ] || return 0
+  for f in "${BACKUP_DIR}"/aerofleet_premig_*.dump; do
+    [ -f "${f}" ] && [ ! -L "${f}" ] && [ -s "${f}" ] || continue
+    base="${f##*/}"
+    [[ "${base}" =~ ^aerofleet_premig_[0-9]{8}T[0-9]{6}Z_([0-9]+_)?[0-9a-f]{12}\.dump$ ]] || continue
+    [ "${f}" != "${keep_file}" ] && [ "${base}" != "${keep_file##*/}" ] || continue
+    cksum="${f}.sha256"
+    [ -f "${cksum}" ] && [ ! -L "${cksum}" ] && [ -s "${cksum}" ] || continue
+    [ "$(wc -l < "${cksum}")" -le 1 ] && [ -z "$(tail -n +2 "${cksum}")" ] || continue
+    line=""
+    IFS= read -r line < "${cksum}" || [ -n "${line}" ] || continue
+    [[ "${line}" =~ ^([0-9a-f]{64})\ \ (.+)$ ]] && [ "${BASH_REMATCH[2]}" = "${base}" ] || continue
+    digest="${BASH_REMATCH[1]}"
+    printf '%s  %s\n' "${digest}" "${f}" | sha256sum -c - >/dev/null 2>&1 || continue
+    valid+=("${base}")
+  done
+  [ "${#valid[@]}" -gt "${keep_n}" ] || return 0
+  mapfile -t sorted < <(printf '%s\n' "${valid[@]}" | LC_ALL=C sort -r)
+  for ((idx = keep_n; idx < ${#sorted[@]}; idx++)); do
+    f="${BACKUP_DIR}/${sorted[idx]}"
+    if ! rm -f "${f}"; then
+      echo "WARNING: Failed to prune old backup: ${f}" >&2
+      continue
+    fi
+    if ! rm -f "${f}.sha256"; then
+      echo "WARNING: Failed to prune old checksum: ${f}.sha256" >&2
+    fi
+  done
+}
+
 check_compose_version() {
   local raw_ver parsed maj min pat pre
   raw_ver="$(docker compose version --short 2>/dev/null)" || fail_stage 1 "Missing 'docker compose' (need >= 2.24.4)."
@@ -747,6 +782,9 @@ write_target_sha_atomic "${TARGET_SHA}" || fail_stage 1 "Failed updating ${TARGE
 DEPLOY_FINISHED=1
 DEPLOY_STAGE="complete"
 write_deploy_status "complete" "0"
+if [ "${MIGRATIONS_RUN}" -eq 1 ] && [ -n "${BACKUP_FILE}" ]; then
+  prune_old_premig_backups "${BACKUP_FILE}" || echo "WARNING: Backup pruning failed; deployment remains complete." >&2
+fi
 if [ "${ROLLBACK_CODE_ONLY}" -eq 1 ]; then
   echo "AeroFleet code-only rollback (${CHECKED_OUT_SHA}) is healthy on 127.0.0.1:8080 and Caddy is enabled and active (migrations skipped)."
 else
