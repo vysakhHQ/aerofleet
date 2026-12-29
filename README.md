@@ -21,7 +21,7 @@ AeroFleet addresses this with a single, modular codebase covering the full path 
 - **Multi-user session security:** Argon2id password hashing, `HttpOnly` JWT cookies (`HS256`, `SameSite=Lax`, `Secure` enforced in staging/production), strict `Origin`/`Referer` checks, HMAC-bound `X-CSRF-Token` validation, role enforcement (`operator`/`admin`), and strict owner isolation on every query and mutation.
 - **Real-time WebSocket streaming:** Owner-scoped `WS /api/v1/ws/telemetry` broadcasting post-commit `telemetry.updated` and `alert.updated` events with periodic authorization revalidation, expiry enforcement (`4401`/`4403`), and ping/pong keep-alive.
 - **Automated alerting:** Transactional low-battery warnings (`<25%`), critical escalation (`<10%`), and recovery resolution (`>=25%`) enforced by a partial unique index, plus a lifespan-managed `asyncio` offline detector (`FOR UPDATE SKIP LOCKED`, `15 s` timeout) and idempotent operator acknowledgement preserving audit history.
-- **Live fleet dashboard:** React + TypeScript + Vite + Tailwind CSS UI featuring authentication views, fleet overview, interactive React Leaflet / OpenStreetMap map, Recharts time-series charts with bounded retention, staleness indicators, resilient WebSocket reconnection, and live alerts panel.
+- **Live fleet dashboard:** React + TypeScript + Vite + Tailwind CSS UI ("Matte Obsidian" console) featuring authentication views, 7-column KPI strip, searchable fleet roster, interactive monochrome React Leaflet / OpenStreetMap map with heading chevron and reticle, telemetry detail ledger, Recharts time-series charts (hover tooltips, unclipped ticks), staleness indicators, resilient WebSocket reconnection, responsive desktop (`1440×900`) and mobile (`390×844`) layouts, and live `ACTIVE`/`RESOLVED` alerts panel.
 - **Five-drone Python simulator:** Standalone `asyncio` client (`simulator/`) flying five concurrent bounded missions (`orbit`, `figure_eight`, `corridor`, `hover_drift`, `perimeter`) with fault isolation, bounded exponential backoff, and secret-redacted logging.
 - **PX4 SITL + MAVLink bridge:** Standalone `pymavlink` bridge (`px4/`) with independent receiver and publisher tasks, PX4 custom-mode decoding, GPS/battery freshness checks, wraparound/reboot handling, and verified live SITL ingestion.
 - **Containerization, CI & IaC:** Multi-stage non-root Docker builds, dev/prod Compose overlays, a 7-job SHA-pinned GitHub Actions CI pipeline, reproducible local load-testing (`5–500` drones), and validated AWS EC2 Terraform code.
@@ -68,7 +68,7 @@ flowchart LR
     BC -->|"telemetry.updated / alert.updated"| WS
 ```
 
-> **Note:** `Caddy` is defined in `infra/terraform/templates/user_data.sh.tftpl` for the undeployed AWS EC2 setup; locally, browsers talk directly to Vite (`:5173`) in dev or Nginx (`:8080`) in Docker prod preview. There is no Redis, Kafka, or multi-worker broker in this architecture.
+> **Note:** `Caddy` (with `1 MB` body limit, security headers incl. `handle_errors`, and `CSP Report-Only`) is embedded in [`infra/terraform/templates/user_data.sh.tftpl`](infra/terraform/templates/user_data.sh.tftpl) for the undeployed AWS EC2 setup; locally, browsers talk directly to Vite (`:5173`) in dev or Nginx (`:8080`, `1m` body limit, matching headers) in Docker prod preview. There is no Redis, Kafka, rate limiter, or multi-worker broker in this architecture.
 
 ---
 
@@ -84,7 +84,7 @@ flowchart LR
 | **Containers** | Docker (multi-stage non-root images), Docker Compose (`docker-compose.yml`, `.dev.yml`, `.prod.yml`), Nginx (`nginxinc/nginx-unprivileged:1.27-alpine`) |
 | **CI/CD** | GitHub Actions (7 parallel jobs, SHA-pinned actions, BuildKit GHA cache, `postgres:17-alpine` service, Terraform `1.17.3`, ShellCheck) |
 | **Infrastructure (IaC)** | Terraform (`>= 1.10, < 2.0`), `hashicorp/aws` `6.75.0` (locked), Caddy (Let's Encrypt HTTPS), AWS Budgets |
-| **Testing & Quality** | `pytest`, `pytest-asyncio`, `httpx.MockTransport`, Vitest + Testing Library, Ruff, ESLint, `tsc -b --noEmit` |
+| **Testing & Quality** | `pytest`, `pytest-asyncio`, `httpx.MockTransport`, Vitest + Testing Library, Ruff, ESLint, `tsc -b --noEmit`, Terraform mocked tests (`13/13`), `deploy.sh` Python `unittest` suite (`8/8`) |
 | **Load Testing** | Custom Python `asyncio` harness (`loadtest/loadtest.py`) using `httpx`, `websockets`, and `docker stats` / `psql` sampling |
 
 ---
@@ -97,14 +97,17 @@ The bridge in [`px4/`](px4/) connects one PX4 SITL vehicle over MAVLink (`pymavl
 
 Verified live on Windows 11 + WSL2 Ubuntu 24.04 LTS along the full path:
 
-**PX4 SITL (`gz_x500`, headless, Gazebo Harmonic 8.16.0) → Windows MAVLink bridge (`px4/.venv`) → FastAPI → PostgreSQL 17 → authenticated WebSocket (`/api/v1/ws/telemetry`)**
+**PX4 SITL (`gz_x500`, headless, Gazebo Harmonic 8.16.0) → Windows MAVLink bridge (`px4/.venv`) → FastAPI → PostgreSQL 17 → authenticated WebSocket (`/api/v1/ws/telemetry`) → React dashboard**
 
-- `43 / 43` telemetry submissions returned `HTTP 201 Created` (`0` HTTP/auth errors, `0` API-key leaks in logs).
-- `43` rows persisted in PostgreSQL 17 with real Zurich SITL coordinates, MSL altitude, heading, speed, battery percentage/voltage, `AUTO_LOITER`, `armed=false`, `3D_FIX`, `gps_satellites=10`, `signal_strength_dbm=NULL`, and distinct `recorded_at` vs `received_at`.
-- Authenticated WebSocket (`HTTP 101 Switching Protocols`) delivered live `telemetry.updated` events.
-- Stopping PX4 triggered an automatic `offline` warning alert after `OFFLINE_AFTER_SECONDS=15`.
+- **Headless integration baseline (`PX4-SITL-01`):** `43 / 43` telemetry submissions returned `HTTP 201 Created` (`0` HTTP/auth errors, `0` API-key leaks in logs), persisted with real Zurich SITL coordinates, MSL altitude, heading, speed, battery percentage/voltage, `AUTO_LOITER`, `armed=false`, `3D_FIX`, `gps_satellites=10`, `signal_strength_dbm=NULL`, and distinct `recorded_at` vs `received_at`. Authenticated WebSocket (`HTTP 101 Switching Protocols`) delivered live `telemetry.updated` events, and stopping PX4 triggered an automatic `offline` warning alert after `OFFLINE_AFTER_SECONDS=15`.
+- **Populated dashboard, offline alert & auto-recovery (`PX4-SITL-VISUAL`, temporary drone later deleted via `HTTP 204` cascade):**
+  - Live `1 Hz` updates streamed via WebSocket with zero page reloads and zero extra REST polling (`936 / 936` `HTTP 201` persisted at recovery check, `0` API-key leaks).
+  - Desktop (`1440×900`) and mobile (`390×844`) verified cleanly (`0` console errors/warnings/DevTools issues, `0` HTTP `>= 400`), including monochrome Zurich map marker, telemetry detail ledger, and all 3 Recharts charts with hover tooltips and unclipped rightmost timestamps.
+  - Stopping only PX4's `UDP 14580` stream (`mavlink stop -u 14580`) kept the bridge running through `8` clean `10.0 s` reconnect cycles, transitioned the drone to `OFFLINE` (`STALE / OFF 0/1`), and created a `warning` / `offline` alert (`+15.93 s`, pushed live over WebSocket).
+  - Resuming `mavlink start` to the dynamically computed Windows gateway returned `HTTP 201` telemetry within ~2 s, restored `ONLINE`, and automatically transitioned the alert to `RESOLVED` (`+2.22 s`, preserving `acknowledged_at = NULL`, `70` total network requests unchanged — zero REST polling).
+  - *(Note: `OPEN ALERTS` / `ALERTS` tab badge counts unacknowledged alerts — `0 active · 1 unack` after auto-recovery until acknowledged — and `DB offline` beside live `ONLINE` is intentional because `touch_last_seen()` updates `last_seen_at` only, which drives the UI's live link badge. On `390px` mobile, the `ALERTS` table scrolls horizontally to view `CREATED`/`STATE`/`ACK`.)*
 
-**Explicitly not tested (do not assume flight readiness):** armed flight, takeoff or mission execution, concurrent execution alongside the five-drone simulator, and visual browser sign-in/rendering during the PX4 run.
+**Explicitly not tested (do not assume flight readiness):** armed flight, takeoff or mission execution, concurrent execution alongside the five-drone simulator, real-world drone missions, and live authenticated browser verification under HTTPS Caddy.
 
 ### Running PX4 SITL over Default WSL2 NAT (Verified)
 
@@ -268,7 +271,7 @@ Safety guards in `backend/app/core/config.py` fail startup if `API_KEY_PEPPER` o
 
 ## Testing & CI
 
-Continuous integration in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on `pull_request` (`main`), `push` (`main`), and `workflow_dispatch`, using read-only `GITHUB_TOKEN` permissions (`contents: read`), `persist-credentials: false`, concurrency cancellation for obsolete PR runs, SHA-pinned official actions, and zero repository secrets. CI validates code, containers, deployment scripts, and mocked Terraform configuration only; it **does not deploy to AWS** or require cloud credentials. *(Note: the updated 7-job workflow has been validated locally only and has not yet been pushed or run on GitHub Actions.)*
+Continuous integration in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on `pull_request` (`main`), `push` (`main`), and `workflow_dispatch`, using read-only `GITHUB_TOKEN` permissions (`contents: read`), `persist-credentials: false`, concurrency cancellation for obsolete PR runs, SHA-pinned official actions, and zero repository secrets. CI validates code, containers, deployment scripts, and mocked Terraform configuration only; it **does not deploy to AWS** or require cloud credentials. *(All 7/7 jobs passed on PR #11 at commit `9504892`, merged in `754a006`. Subsequent follow-up changes on this branch — dashboard redesign, T3 `standard` CPU credits, backup retention, HTTP security headers/limits/`CSP-Report-Only`, and these docs — are validated locally pending follow-up PR CI.)*
 
 ### Seven Parallel CI Jobs (`ubuntu-latest`)
 
@@ -279,10 +282,10 @@ Continuous integration in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
 | **`px4`** | Python 3.13 (full checkout for `backend/app/schemas/telemetry.py`) | Locked install, `pip check`, `ruff check .`, `ruff format --check .`, `pytest -v` |
 | **`frontend`** | Node.js 24 | `npm ci`, `npm run lint`, `npm run typecheck`, `npm test -- --run`, `npm run build` |
 | **`docker`** | Docker Buildx (GHA cache, `ignore-error=true`) | `docker compose config --quiet` (dev and prod with synthetic vars) + build-only validation of `backend` (`target: runtime`) and `frontend` (`target: prod`) with zero secret build args and no registry push |
-| **`terraform`** | Terraform `1.17.3` (`hashicorp/setup-terraform`, `terraform_wrapper: false`) | `terraform fmt -check -recursive -diff`, `terraform init -backend=false -lockfile=readonly -input=false -no-color`, `terraform validate -no-color`, `terraform test -no-color` (mocked provider, no AWS calls) |
-| **`deploy-script`** | Python 3.13 + Terraform `1.17.3` + ShellCheck | `bash -n infra/deploy/deploy.sh`; renders `user_data` in `$RUNNER_TEMP` (verifying gzip headroom `<= 14,336` B, embedded `deploy.sh` parity, and `bash -n` for `representative` and `non_repetitive_long`); guaranteed `shellcheck --severity=warning` on `infra/deploy/deploy.sh` and the rendered bootstrap; `python -m unittest discover -s infra/deploy/tests -v` |
+| **`terraform`** | Terraform `1.17.3` (`hashicorp/setup-terraform`, `terraform_wrapper: false`) | `terraform fmt -check -recursive -diff`, `terraform init -backend=false -lockfile=readonly -input=false -no-color`, `terraform validate -no-color`, `terraform test -no-color` (mocked provider, no AWS calls; `13` tests locally including `instance_credits.tftest.hcl`) |
+| **`deploy-script`** | Python 3.13 + Terraform `1.17.3` + ShellCheck | `bash -n infra/deploy/deploy.sh`; renders `user_data` in `$RUNNER_TEMP` (verifying gzip headroom `<= 14,336` B, embedded `deploy.sh` parity, and `bash -n` for `representative` and `non_repetitive_long`); guaranteed `shellcheck --severity=warning` on `infra/deploy/deploy.sh` and the rendered bootstrap; `python -m unittest discover -s infra/deploy/tests -v` (`8` test methods locally) |
 
-The original five jobs (`backend`, `simulator`, `px4`, `frontend`, `docker`) were configured as required status checks on `main`; add `terraform` and `deploy-script` to branch protection once this updated workflow runs on GitHub.
+The original five jobs (`backend`, `simulator`, `px4`, `frontend`, `docker`) were configured as required status checks on `main`; add `terraform` and `deploy-script` to branch protection now that PR #11 is merged.
 
 ### Local Verification Commands
 
@@ -352,17 +355,19 @@ Raw data and full analysis: [`loadtest/results/REPORT.md`](loadtest/results/REPO
 
 ## Terraform / AWS Deployment Architecture
 
-> **Status: Infrastructure code is implemented and validated locally, but has NOT been deployed to AWS. Zero AWS resources have been created.**
+> **Status: Infrastructure code is implemented and validated locally only. It has NOT been deployed to AWS, and zero AWS resources have been created.**
 
-[`infra/terraform/`](infra/terraform/) defines a cost-conscious single-host deployment (`terraform fmt`, `terraform init -backend=false -lockfile=readonly`, `terraform validate` with `hashicorp/terraform:1.17.3` and locked `hashicorp/aws` `6.75.0`, plus `bash -n` checks on bootstrap scripts):
+[`infra/terraform/`](infra/terraform/) defines a cost-conscious single-host deployment (`terraform fmt`, `terraform init -backend=false -lockfile=readonly`, `terraform validate`, and `13/13` mocked `terraform test` checks with `hashicorp/terraform:1.17.3` and locked `hashicorp/aws` `6.75.0`, plus `8/8` `infra/deploy/tests/test_deploy.py` tests and ShellCheck `0.9.0` checks):
 
-- **Minimal networking:** Dedicated VPC (`10.20.0.0/16`), one public subnet, Internet Gateway, and route table — intentionally omitting NAT Gateways, ALBs, and RDS to keep baseline costs low (~USD 23/month estimate on `us-east-1` with `t3.small` + attached EIP + 50 GiB `gp3`, excl. egress/DNS).
-- **Compute & storage:** Ubuntu 24.04 LTS (`x86_64`) EC2 instance (IMDSv2 enforced, encrypted `gp3` root volume) plus a separate encrypted `gp3` data volume (`prevent_destroy = true`) mounted at `/mnt/aerofleet-data` for Docker's `data-root` (including `postgres_data`) and Caddy TLS state.
-- **Access & security:** Security group exposes `80`/`443` and optional SSH restricted to `var.admin_ssh_cidr` (rejects `0.0.0.0/0` and CIDRs broader than `/16`). PostgreSQL (`5432`), FastAPI (`8000`), and Nginx (`8080`) remain private. Least-privilege IAM role attaches only `AmazonSSMManagedInstanceCore`.
-- **Automated HTTPS & bootstrap:** `templates/user_data.sh.tftpl` contains zero secrets, writes `/etc/docker/daemon.json` before installing `docker-ce`, configures Caddy for automatic Let's Encrypt HTTPS proxying to `127.0.0.1:8080`, and installs `/opt/aerofleet/deploy.sh`.
+- **Minimal networking:** Dedicated VPC (`10.20.0.0/16`), one public subnet pinned to required `var.availability_zone`, Internet Gateway, and public route table — intentionally omitting NAT Gateways, ALBs, and RDS to avoid high fixed costs.
+- **Estimated monthly cost (estimates, NOT live AWS quotes):** `us-east-1` minimum ~`\$22.83/mo` (`~₹2,519/mo` incl. 18% GST at `1 USD ≈ ₹93.50`); `ap-south-1` minimum ~`\$24.80/mo` (`~₹2,736/mo` incl. 18% GST), excluding Route 53, snapshots, egress over the 100 GB global free allowance, and domain registration. Stopped EC2 instances still incur EBS (`50 GiB gp3`) + Elastic IP charges (`~\$7.65–\$8.45/mo` pre-GST).
+- **Compute & storage:** Ubuntu 24.04 LTS (`x86_64`) EC2 instance (default `t3.small`, IMDSv2 enforced, `ignore_changes = [ami]`, dynamic `credit_specification { cpu_credits = "standard" }` for `t2.*`/`t3.*`/`t3a.*` to prevent surplus CPU credit billing, encrypted `30 GiB gp3` root volume) plus a separate encrypted `20 GiB gp3` data volume (`prevent_destroy = true`) mounted by UUID at `/mnt/aerofleet-data` for Docker's `data-root` (including `postgres_data`) and Caddy TLS state (bind-mounted at `/var/lib/caddy`).
+- **Access & security:** Security group exposes `80`/`443` publicly; SSH TCP `22` is **disabled by default (`enable_ssh = false`, SSM-only)** and only created when opted in with both restricted `var.admin_ssh_cidr` (`>= /16`, `0.0.0.0/0` forbidden) and a valid `var.ssh_public_key`. PostgreSQL (`5432`), FastAPI (`8000`), and Nginx (`8080`) remain private. Least-privilege IAM role attaches only `AmazonSSMManagedInstanceCore`.
+- **Bootstrap & externalized `deploy.sh`:** [`infra/deploy/deploy.sh`](infra/deploy/deploy.sh) is embedded into gzipped `user_data` inside `templates/user_data.sh.tftpl` (EC2 limit `16,384 B`, CI safety ceiling **`14,336 B`**; latest local sizes: `13,764 B` representative / `14,001 B` long) and installed at `/opt/aerofleet/deploy.sh` (`root:root`, `0750`). Bootstrap contains zero secrets, configures Docker `data-root` before installing `docker-ce`, leaves Caddy stopped/disabled until `deploy.sh` succeeds, runs explicit pre-migration backups with retention (newest **5 valid prior** pairs plus the current backup, pruned only after `target-sha-update` succeeds), enforces dual-flag code-only rollback, and updates `target_sha` atomically.
+- **HTTP security & limitations:** Caddy (`:80`/`:443`) and Nginx (`127.0.0.1:8080`) enforce `1 MB` / `1m` request-body limits and consistent security headers across `/`, `/assets/`, `/api/` (plus Caddy `handle_errors` for synthetic `413` responses, validated live on Caddy `v2.11.9` → Nginx `1.27`). **CSP currently runs as `Content-Security-Policy-Report-Only`** (not enforced yet) pending live authenticated HTTPS runtime verification, and **no rate limiting is implemented**.
 - **Budget alerts:** Monthly `aws_budgets_budget` notifying `var.budget_alert_emails` at `80%` actual, `100%` actual, and `100%` forecasted (advisory alerts only, **not** a hard spending cap).
 
-See [`infra/terraform/README.md`](infra/terraform/README.md) for prerequisites, deployment steps, cost assumptions, and teardown notes.
+See [`infra/terraform/README.md`](infra/terraform/README.md) for the complete AWS topology, deployment lifecycle, backup retention, rollback, disaster recovery, cost estimates, and teardown runbook.
 
 ---
 
@@ -411,15 +416,20 @@ aerofleet/
 │   ├── pyproject.toml
 │   ├── requirements.lock.txt
 │   └── tests/                      # 27 deterministic unit & regression tests
-├── infra/terraform/
-│   ├── versions.tf                 # Terraform >= 1.10, hashicorp/aws ~> 6.75
-│   ├── variables.tf                # Validated inputs
-│   ├── main.tf                     # VPC, SG, IAM, EC2, EIP, EBS, Budgets
-│   ├── outputs.tf                  # Connection & DNS outputs
-│   ├── .terraform.lock.hcl         # Locked AWS provider 6.75.0 (linux/windows amd64)
-│   ├── terraform.tfvars.example    # Placeholder inputs only
-│   ├── templates/user_data.sh.tftpl
-│   └── README.md
+├── infra/
+│   ├── deploy/
+│   │   ├── deploy.sh               # Externalized migration-aware EC2 deploy script
+│   │   └── tests/test_deploy.py    # 8-method deploy, backup retention & HTTP security suite
+│   └── terraform/
+│       ├── versions.tf             # Terraform >= 1.10, hashicorp/aws ~> 6.75
+│       ├── variables.tf            # Validated inputs (incl. required availability_zone)
+│       ├── main.tf                 # VPC, SG, IAM, EC2 (T-family standard credits), EIP, EBS, Budgets
+│       ├── outputs.tf              # Connection & DNS outputs
+│       ├── .terraform.lock.hcl     # Locked AWS provider 6.75.0 (linux/windows amd64)
+│       ├── terraform.tfvars.example # Placeholder inputs only
+│       ├── templates/user_data.sh.tftpl # Bootstrap + Caddyfile (sec_headers + handle_errors)
+│       ├── tests/                  # Mocked Terraform tests (13/13: AZ, credits, user-data size)
+│       └── README.md               # Full deployment, backup, recovery & cost runbook
 └── loadtest/
     ├── loadtest.py                 # Progressive async load-testing harness
     ├── README.md
@@ -430,9 +440,10 @@ aerofleet/
 
 ## Future Improvements
 
+- **Promote CSP to enforcing mode & add rate limiting:** After live authenticated HTTPS verification (Leaflet, Recharts, Google Fonts, OSM tiles, `wss://`), switch `Content-Security-Policy-Report-Only` to `Content-Security-Policy`, and add trusted real-IP rate limiting (e.g., throttling `/api/v1/auth/` without impacting multi-drone telemetry ingestion).
 - **Production-profile load testing:** Benchmark the non-`--reload` production Compose stack (and an actual EC2 host) with tuned `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` and optional telemetry batching to measure production capacity rather than dev-stack capacity.
 - **Horizontal scaling:** Replace the in-process `TelemetryBroadcaster` and per-process offline detector with a shared pub/sub broker and coordinated worker lease so multiple API workers can serve high fleet counts and many concurrent dashboard viewers.
-- **Armed PX4 SITL & multi-vehicle validation:** Extend live SITL testing beyond disarmed ground telemetry to armed takeoff/mission execution, battery drain/alert transitions, and concurrent simulated + PX4 vehicles.
-- **Remote Terraform state & backups:** Move Terraform state to an encrypted S3 backend with locking and add scheduled off-instance PostgreSQL backups (`pg_dump` to S3 or EBS snapshots).
+- **Armed PX4 SITL & multi-vehicle validation:** Extend live SITL testing beyond disarmed ground telemetry, offline alerts, and browser rendering to armed takeoff/mission execution, battery drain/alert transitions, and concurrent simulated + PX4 vehicles.
+- **Remote Terraform state & off-instance backups:** Move Terraform state to an encrypted S3 backend with locking and add scheduled off-instance PostgreSQL backups (`pg_dump` to S3 or EBS snapshots) plus a `deploy.sh` concurrency lock (`flock`).
 - **Observability:** Export Prometheus metrics and OpenTelemetry traces for ingestion latency, DB pool saturation, WebSocket client counts, and offline-detector sweep duration.
-- **Alert & auth hardening:** Add server-side token revocation/refresh tokens, per-endpoint rate limiting, and optional external notification channels (email/webhook) for critical alerts.
+- **Alert & auth hardening:** Add server-side token revocation/refresh tokens and optional external notification channels (email/webhook) for critical alerts.
