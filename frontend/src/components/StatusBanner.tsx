@@ -21,17 +21,17 @@ export function StatusBanner({
     return (
       <div
         role="alert"
-        className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-500/40 bg-rose-950/50 px-4 py-2 text-xs text-rose-200"
+        className="flex flex-wrap items-center justify-between gap-2 border-b border-[#252420] border-l-2 border-l-[#cf6358] bg-[#161110] px-5 py-2 text-[12px] text-[#dc7d73]"
       >
         <div>
-          <strong className="font-semibold">Access restricted.</strong>{" "}
+          <strong className="font-medium text-[#ece9e1]">Access restricted.</strong>{" "}
           {errorMessage ??
             "Your account does not have permission to view operator fleet telemetry. Sign in with an operator or admin account."}
         </div>
         <button
           type="button"
           onClick={onRetry}
-          className="rounded border border-rose-400/50 bg-rose-900/50 px-2.5 py-0.5 text-[11px] font-medium hover:bg-rose-800/60"
+          className="rounded-[2px] border border-[#cf6358]/50 px-2.5 py-0.5 font-mono text-[10px] tracking-[0.08em] uppercase transition-colors hover:bg-[#cf6358]/15"
         >
           Retry Check
         </button>
@@ -43,13 +43,13 @@ export function StatusBanner({
     return (
       <div
         role="alert"
-        className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-500/40 bg-rose-950/40 px-4 py-2 text-xs text-rose-200"
+        className="flex flex-wrap items-center justify-between gap-2 border-b border-[#252420] border-l-2 border-l-[#cf6358] bg-[#161110] px-5 py-2 text-[12px] text-[#dc7d73]"
       >
         <span>{errorMessage ?? "Failed to load fleet snapshot from API."}</span>
         <button
           type="button"
           onClick={onRetry}
-          className="rounded border border-rose-400/50 bg-rose-900/50 px-2.5 py-0.5 text-[11px] font-medium hover:bg-rose-800/60"
+          className="rounded-[2px] border border-[#cf6358]/50 px-2.5 py-0.5 font-mono text-[10px] tracking-[0.08em] uppercase transition-colors hover:bg-[#cf6358]/15"
         >
           Retry
         </button>
@@ -61,7 +61,7 @@ export function StatusBanner({
     return (
       <div
         role="status"
-        className="border-b border-amber-500/30 bg-amber-950/40 px-4 py-1.5 text-xs text-amber-200"
+        className="border-b border-[#252420] border-l-2 border-l-[#d4a14d] bg-[#16140f] px-5 py-1.5 text-[12px] text-[#dfb367]"
       >
         Live WebSocket disconnected. Reconnecting (attempt {Math.max(1, reconnectAttempt)}) with
         exponential backoff; data will resynchronize automatically once connected.
@@ -73,7 +73,7 @@ export function StatusBanner({
     return (
       <div
         role="status"
-        className="border-b border-slate-700 bg-slate-900 px-4 py-1.5 text-xs text-slate-300"
+        className="border-b border-[#252420] border-l-2 border-l-[#5f5c54] bg-[#10100e] px-5 py-1.5 text-[12px] text-[#a6a297]"
       >
         Live WebSocket stream is disconnected. Showing last received snapshot.
       </div>
@@ -84,13 +84,11 @@ export function StatusBanner({
     return (
       <div
         role="status"
-        className="border-b border-slate-700 bg-slate-900/80 px-4 py-2 text-xs text-slate-300"
+        className="border-b border-[#252420] border-l-2 border-l-[#c99a4e] bg-[#11110f] px-5 py-2 text-[12px] text-[#a6a297]"
       >
         No drones registered for the current operator yet. Provision drones via{" "}
-        <code className="rounded bg-slate-800 px-1 py-0.5 font-mono text-[11px] text-sky-300">
-          POST /api/v1/drones
-        </code>{" "}
-        and start the simulator.
+        <code className="font-mono text-[11px] text-[#ece9e1]">POST /api/v1/drones</code> and
+        start the simulator.
       </div>
     );
   }

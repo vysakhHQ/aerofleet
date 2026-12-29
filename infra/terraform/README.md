@@ -1,18 +1,25 @@
 # AeroFleet AWS Deployment (Terraform — Milestone 8)
 
+> **Deployment status:** Infrastructure code and `deploy.sh` are **validated locally only** and have **NOT been deployed to AWS**. Zero AWS resources have been created.
+
 Minimal, cost-conscious AWS EC2 deployment reusing the existing AeroFleet production Docker Compose stack (`docker-compose.yml` + `docker-compose.prod.yml`) behind **Caddy** for automated Let's Encrypt HTTPS termination.
 
 ## Architecture
 
 - **Networking:** Dedicated VPC (`10.20.0.0/16`), one public subnet (`10.20.1.0/24`) pinned to the required `var.availability_zone` (no `names[0]` fallback), Internet Gateway, and public route table. **No NAT Gateway, no ALB, and no RDS** to avoid high fixed monthly costs.
-- **Compute:** Single Ubuntu 24.04 LTS (`x86_64`) EC2 instance (default `t3.small`, 2 vCPU / 2 GiB RAM, IMDSv2 enforced, encrypted `gp3` root volume) inside `aws_subnet.public` with a **stable Elastic IP** for DNS.
+- **Compute:** Single Ubuntu 24.04 LTS (`x86_64`) EC2 instance (default `t3.small`, 2 vCPU / 2 GiB RAM, IMDSv2 enforced with `http_put_response_hop_limit = 1`, `ignore_changes = [ami]`, encrypted `30 GiB gp3` root volume) inside `aws_subnet.public` with a **stable Elastic IP** for DNS. A dynamic `credit_specification` block sets **`cpu_credits = "standard"`** for `t2.*`, `t3.*`, and `t3a.*` instance types (omitted for non-burstable families) to eliminate surplus `$0.05/vCPU-hr` burst billing at the trade-off of baseline throttling once credits deplete.
 - **Persistent storage:** Separate encrypted `gp3` EBS data volume (default `20` GiB, `lifecycle { prevent_destroy = true }`) explicitly pinned to the same `var.availability_zone` and mounted by UUID at `/mnt/aerofleet-data` holding Docker's `data-root` (`/mnt/aerofleet-data/docker`, including the `postgres_data` named volume) and Caddy's TLS/ACME state (`/mnt/aerofleet-data/caddy`, bind-mounted at `/var/lib/caddy` — no symlink). Systemd drop-ins prevent Docker and Caddy from starting if the persistent mounts are missing.
 - **Security group:**
   - `TCP 443` and `TCP 80` (`0.0.0.0/0`): HTTPS traffic and Let's Encrypt HTTP-01 / HTTP→HTTPS redirect.
   - `TCP 22` (**absent by default**; `enable_ssh = false`): only created when explicitly opted in with **both** a restricted IPv4 `admin_ssh_cidr` (`>= /16`, prefer `/32`; `0.0.0.0/0` forbidden) and a valid OpenSSH `ssh_public_key`.
   - **PostgreSQL (`5432`), FastAPI (`8000`), and Nginx (`8080`) are never exposed publicly.**
 - **Administrative access (SSM-first):** Default access is keyless **AWS Systems Manager Session Manager** via the least-privilege EC2 instance role (`AmazonSSMManagedInstanceCore` only, outbound HTTPS `443` allowed through the IGW — no VPC endpoints, NAT Gateway, static AWS keys, or extra paid services required). Note: live SSM connectivity has **not** yet been verified on an AWS EC2 instance.
-- **TLS / Reverse Proxy:** Caddy runs on the EC2 host (`:80` / `:443`), manages Let's Encrypt certificate issuance and renewal automatically, sends HSTS, and proxies HTTP and WebSocket traffic to `http://127.0.0.1:8080` (`aerofleet-frontend-1` Nginx, which proxies `/api/` and `/api/v1/ws/` to `backend:8000`).
+- **TLS, Reverse Proxy & HTTP Security:** Caddy runs on the EC2 host (`:80` / `:443`), manages Let's Encrypt certificate issuance and renewal automatically, and proxies HTTP and WebSocket traffic to `http://127.0.0.1:8080` (`aerofleet-frontend-1` Nginx, which proxies `/api/` and `/api/v1/ws/` to `backend:8000`).
+  - **Request-body limits:** `1 MB` at Caddy (`request_body { max_size 1MB }`) and `1m` at Nginx (`client_max_body_size 1m;`).
+  - **Security headers & inheritance:** Caddy defines a reusable `(sec_headers)` snippet setting `Strict-Transport-Security "max-age=31536000; includeSubDomains"`, `X-Content-Type-Options "nosniff"`, `X-Frame-Options "DENY"`, `Referrer-Policy "strict-origin-when-cross-origin"`, `Content-Security-Policy-Report-Only`, and `-Server`. Importing `sec_headers` in both the site block and `handle_errors` ensures normal responses and Caddy-generated errors (including synthetic `413`) carry exactly one copy of each header (verified live on `caddy:2-alpine` `v2.11.9` → Nginx `1.27`). In `frontend/nginx.conf`, child locations declaring `add_header` (`/`, `/assets/`) explicitly repeat all 4 headers so Nginx does not drop `server`-level headers (`/api/`, `/api/v1/ws/`, and `/healthz` declare no `add_header` and inherit all 4).
+  - **CSP mode (Report-Only):** Both Caddy and Nginx currently emit **`Content-Security-Policy-Report-Only`** (not yet enforced): `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://*.tile.openstreetmap.org; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'`. It remains Report-Only until authenticated HTTPS runtime rendering (Leaflet/OSM tiles, Recharts tooltips, inline styles, `wss://`) is verified end-to-end.
+  - **Rate limiting:** **Not implemented** in Caddy, Nginx, or FastAPI.
+- **User-data size guard:** `aws_instance.app` passes gzipped `user_data_base64` (EC2 limit **`16,384` bytes** after base64 decoding). `tests/user_data_size.tftest.hcl` and CI's `deploy-script` job enforce a stricter **`14,336`-byte safety ceiling** (`2 KiB` headroom); latest local measurements are **`13,764 B`** (`representative`) and **`14,001 B`** (`non_repetitive_long`, `335 B` margin under `14,336 B`).
 - **Budget guard:** Monthly AWS Budgets cost alert (default `$25/month`) notifying `var.budget_alert_emails` at **80% actual**, **100% actual**, and **100% forecasted**.
 
 ## Prerequisites
@@ -124,6 +131,7 @@ sudo /opt/aerofleet/deploy.sh
 8. **`health-checks`:** Waits up to 90s for `http://127.0.0.1:8080/healthz` and `/api/v1/health/ready`.
 9. **`caddy-activation`:** Runs the non-blocking advisory DNS check (`IMDSv2` vs `getent ahostsv4`), validates `/etc/caddy/Caddyfile`, runs `systemctl enable caddy`, starts/reloads `caddy.service`, and verifies `systemctl is-active --quiet caddy`.
 10. **`target-sha-update`:** Atomically updates `/opt/aerofleet/target_sha` **only after every preceding stage succeeds**.
+11. **Post-completion backup retention (when `MIGRATIONS_RUN=1` and `BACKUP_FILE` is set):** Only after `target-sha-update`, `DEPLOY_FINISHED=1`, and `status=complete` are recorded, `prune_old_premig_backups()` retains the **5 newest valid prior** premigration pairs plus the current deployment's backup (up to 6 total). It matches strictly `aerofleet_premig_YYYYMMDDTHHMMSSZ_([0-9]+_)?<sha12>.dump` (regular non-symlink non-empty file) with a single-line matching `.sha256` sidecar verified via `sha256sum -c`, sorted descending by basename (embedded UTC timestamp). Manual backups, unrelated files, and incomplete/invalid/corrupted pairs are never deleted (and never counted toward the 5 kept valid pairs). No pruning runs when `migrations_run=0` or after any failed stage. Each stale `.dump` is deleted before its `.sha256`; any `rm` failure logs a `WARNING:` (keeping the sidecar for an undeleted dump) and preserves exit status `0`. *(Note: `deploy.sh` does not currently use a concurrency lock such as `flock`, so avoid overlapping manual runs.)*
 
 On failure or `SIGINT`/`SIGTERM` interruption, `deploy.sh` cleans up incomplete temporary files **and** any newly published incomplete final backup artifacts created by the current attempt (while preserving pre-existing backups), records `stage`, `status` (`failed`/`interrupted`), `exit_code`, `migrations_run`, and verified `backup_file` in `/opt/aerofleet/deploy.status`, preserves `PREV_SHA` in `target_sha`, leaves Caddy untouched if it failed before `caddy-activation`, **never** runs `alembic downgrade`, **never** auto-restores the database, and **never** silently restarts the previous application against a possibly incompatible schema.
 
@@ -555,19 +563,23 @@ To move AeroFleet to another AZ intentionally (expect downtime):
 
 AWS Budgets are advisory notifications only and **do not automatically stop EC2 instances**. Note that budget alarms lag actual usage by several hours.
 
-## Rough Monthly Cost Assumptions (`us-east-1`, 730 hrs/month)
+## Rough Monthly Cost Assumptions (Estimates Only — NOT Live AWS Quotes)
 
-| Resource | Configuration | Est. Monthly Cost |
-| --- | --- | --- |
-| EC2 `t3.small` (on-demand Linux) | 2 vCPU, 2 GiB RAM | ~\$15.18 |
-| Public IPv4 / Elastic IP | 1 attached IPv4 (`\$0.005/hr`) | ~\$3.65 |
-| Root EBS (`gp3`) | 30 GiB encrypted | ~\$2.40 |
-| Persistent Data EBS (`gp3`) | 20 GiB encrypted | ~\$1.60 |
-| VPC / IGW / SG / IAM / Budgets | 1 budget (<2 free tier) | \$0.00 |
-| **Baseline total (excl. egress/DNS)** | | **~\$22.83 / month** |
+> **Not deployed / estimate only:** No AWS resources exist. Figures assume `730 hrs/month`, no Free Tier allowance, and `1 USD ≈ ₹93.50` (late-December 2026 range `₹91.55–₹93.85`). India-billed accounts typically add **18% GST** (shown in parentheses).
 
-- Estimates exclude Route 53 hosted zones (~\$0.50/mo if used), outbound data transfer above the AWS free tier, snapshots, and regional pricing differences.
-- Using `t3.micro` reduces compute to ~\$7.59/mo (~$15.24/mo total) but leaves very tight memory during Vite/Docker builds even with the 2 GiB swapfile.
+| Resource | Configuration | `us-east-1` (USD) | `ap-south-1` (USD) |
+| --- | --- | ---: | ---: |
+| EC2 `t3.small` (on-demand Linux, `standard` CPU credits) | 2 vCPU, 2 GiB RAM (`730h`) | ~\$15.18 | ~\$16.35 |
+| Public IPv4 / Elastic IP | 1 attached IPv4 (`\$0.005/hr`) | ~\$3.65 | ~\$3.65 |
+| Root EBS (`gp3`) | 30 GiB encrypted | ~\$2.40 | ~\$2.88 |
+| Persistent Data EBS (`gp3`) | 20 GiB encrypted | ~\$1.60 | ~\$1.92 |
+| VPC / IGW / SG / IAM / Budgets / SSM | 1 standard budget (<2 free) | \$0.00 | \$0.00 |
+| **Minimum baseline (excl. DNS/snaps/egress)** | | **~\$22.83 / mo** *(~₹2,135; ~₹2,519 incl. 18% GST)* | **~\$24.80 / mo** *(~₹2,319; ~₹2,736 incl. 18% GST)* |
+
+- **Stopped instances still incur charges:** Stopping EC2 pauses compute only; `50 GiB gp3` + Elastic IP continue billing at **~\$7.65/mo (`us-east-1`) / ~\$8.45/mo (`ap-south-1`)** pre-GST.
+- Estimates exclude Route 53 hosted zones (~\$0.50/mo if used), annual domain registration (~\$12–\$15/yr for `.com`), incremental EBS snapshots (~\$0.05–\$0.055/GB-mo), outbound data transfer above the 100 GB/mo global free allowance (\$0.09/GB), and regional/FX changes.
+- Dynamic `credit_specification { cpu_credits = "standard" }` eliminates `\$0.05/vCPU-hr` T3 Unlimited surplus charges (trading sustained burst speed for cost predictability).
+- Using `t3.micro` reduces `us-east-1` compute to ~\$7.59/mo (~\$15.24/mo total pre-GST) but leaves very tight memory during Vite/Docker builds even with the 2 GiB swapfile.
 - Attaching an Elastic IP costs the same as an auto-assigned public IPv4 on AWS (`\$0.005/hr`) while keeping DNS stable across instance stop/start.
 
 ## Cleanup / Teardown

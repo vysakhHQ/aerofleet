@@ -120,8 +120,20 @@ export default function App() {
 
   if (authStatus === "checking") {
     return (
-      <div className="flex h-screen items-center justify-center bg-[#0b0f14] text-xs text-slate-400">
-        Verifying AeroFleet session...
+      <div className="flex h-screen flex-col items-center justify-center gap-3 bg-[#0c0c0b]">
+        <svg
+          viewBox="0 0 24 24"
+          className="h-5 w-5 text-[#c99a4e]"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.25"
+          aria-hidden="true"
+        >
+          <path d="M12 3l6.5 16.5-6.5-3.5-6.5 3.5L12 3z" />
+        </svg>
+        <span className="font-mono text-[10px] tracking-[0.22em] text-[#878379] uppercase">
+          Verifying AeroFleet session
+        </span>
       </div>
     );
   }
@@ -133,7 +145,7 @@ export default function App() {
   }
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#0b0f14] text-slate-100">
+    <div className="flex min-h-screen flex-col bg-[#0c0c0b] text-[#ece9e1] lg:h-screen lg:overflow-hidden">
       <TopBar
         summary={summary}
         connectionState={state.connectionState}
@@ -152,7 +164,7 @@ export default function App() {
         onRetry={refresh}
       />
 
-      <main className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto lg:grid-cols-[270px_minmax(0,1fr)_300px] lg:overflow-hidden">
+      <main className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[268px_minmax(0,1fr)_324px] lg:overflow-hidden">
         <DroneList
           drones={filteredDrones}
           latestTelemetry={state.latestTelemetry}
@@ -183,50 +195,59 @@ export default function App() {
         />
       </main>
 
-      <section className="border-t border-[#1e293b] bg-[#111821] px-4 py-2.5">
-        <div className="mb-2 flex items-center gap-2 border-b border-[#1e293b] pb-1.5">
-          <button
-            type="button"
-            onClick={() => setBottomTab("charts")}
-            className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
-              bottomTab === "charts"
-                ? "bg-sky-500/15 text-sky-300"
-                : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-            }`}
-          >
-            Telemetry Charts
-          </button>
-          <button
-            type="button"
-            onClick={() => setBottomTab("alerts")}
-            className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
-              bottomTab === "alerts"
-                ? "bg-amber-500/15 text-amber-200"
-                : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-            }`}
-          >
-            Alerts
-            {summary.unacknowledgedAlerts > 0 && (
-              <span className="rounded bg-amber-500/20 px-1.5 font-mono text-[10px] text-amber-300">
-                {summary.unacknowledgedAlerts}
-              </span>
-            )}
-          </button>
+      <section className="shrink-0 border-t border-[#252420] bg-[#131311]">
+        <div className="flex items-center justify-between border-b border-[#252420] px-5">
+          <div className="flex items-center gap-6">
+            <button
+              type="button"
+              onClick={() => setBottomTab("charts")}
+              className={`relative border-b-2 py-2.5 text-[11px] font-medium tracking-[0.12em] uppercase transition-colors ${
+                bottomTab === "charts"
+                  ? "border-[#c99a4e] text-[#ece9e1]"
+                  : "border-transparent text-[#878379] hover:text-[#ece9e1]"
+              }`}
+            >
+              Telemetry Charts
+            </button>
+            <button
+              type="button"
+              onClick={() => setBottomTab("alerts")}
+              className={`relative inline-flex items-center gap-2 border-b-2 py-2.5 text-[11px] font-medium tracking-[0.12em] uppercase transition-colors ${
+                bottomTab === "alerts"
+                  ? "border-[#c99a4e] text-[#ece9e1]"
+                  : "border-transparent text-[#878379] hover:text-[#ece9e1]"
+              }`}
+            >
+              Alerts
+              {summary.unacknowledgedAlerts > 0 && (
+                <span className="font-mono text-[10px] font-medium text-[#d4a14d] tabular-nums">
+                  {summary.unacknowledgedAlerts}
+                </span>
+              )}
+            </button>
+          </div>
+          <span className="hidden font-mono text-[10px] tracking-[0.08em] text-[#878379] uppercase sm:inline">
+            {bottomTab === "charts"
+              ? `${selectedHistory.length} / ${config.maxHistoryPoints} samples`
+              : `${state.alerts.filter((a) => !a.resolved_at).length} active`}
+          </span>
         </div>
 
-        {bottomTab === "charts" ? (
-          <TelemetryCharts
-            droneName={selectedDrone?.name ?? null}
-            points={selectedHistory}
-            maxPoints={config.maxHistoryPoints}
-          />
-        ) : (
-          <AlertsPanel
-            alerts={state.alerts}
-            drones={state.drones}
-            onAcknowledge={acknowledgeAlert}
-          />
-        )}
+        <div className="px-5 py-3">
+          {bottomTab === "charts" ? (
+            <TelemetryCharts
+              droneName={selectedDrone?.name ?? null}
+              points={selectedHistory}
+              maxPoints={config.maxHistoryPoints}
+            />
+          ) : (
+            <AlertsPanel
+              alerts={state.alerts}
+              drones={state.drones}
+              onAcknowledge={acknowledgeAlert}
+            />
+          )}
+        </div>
       </section>
     </div>
   );

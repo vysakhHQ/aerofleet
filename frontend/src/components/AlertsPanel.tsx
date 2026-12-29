@@ -26,78 +26,78 @@ export function AlertsPanel({ alerts, drones, onAcknowledge }: AlertsPanelProps)
 
   return (
     <div className="flex h-full flex-col">
-      <div className="mb-2 flex items-center justify-between">
-        <span className="text-[11px] font-semibold tracking-wider text-slate-300 uppercase">
+      <div className="mb-2 flex items-center justify-between md:hidden">
+        <span className="font-mono text-[10px] tracking-[0.12em] text-[#a6a297] uppercase">
           Fleet Alerts
         </span>
-        <span className="font-mono text-[10px] text-slate-400">
+        <span className="font-mono text-[10px] text-[#878379] tabular-nums">
           {alerts.filter((a) => !a.resolved_at).length} active ·{" "}
-          {alerts.filter((a) => !a.acknowledged).length} unack / {alerts.length} total
+          {alerts.filter((a) => !a.acknowledged).length} unack / {alerts.length}
         </span>
       </div>
 
       {ackError && (
         <div
           role="alert"
-          className="mb-2 rounded border border-rose-500/40 bg-rose-950/40 px-2.5 py-1.5 text-xs text-rose-200"
+          className="mb-2 border-l-2 border-[#cf6358] bg-[#161110] px-3 py-1.5 text-[12px] text-[#dc7d73]"
         >
           {ackError}
         </div>
       )}
 
       {alerts.length === 0 ? (
-        <div className="flex h-[170px] items-center justify-center rounded border border-[#1e293b] bg-[#0e141c] text-xs text-slate-400">
+        <div className="flex h-[156px] items-center justify-center border border-[#252420] bg-[#0e0e0c] font-mono text-[11px] text-[#878379]">
           No alerts recorded for this operator.
         </div>
       ) : (
-        <div className="max-h-[175px] overflow-y-auto rounded border border-[#1e293b] bg-[#0e141c]">
-          <table className="w-full text-left text-xs">
-            <thead className="sticky top-0 border-b border-[#1e293b] bg-[#111821] text-[10px] tracking-wider text-slate-400 uppercase">
+        <div className="max-h-[168px] overflow-auto border border-[#252420] bg-[#0e0e0c]">
+          <table className="w-full min-w-[640px] text-left text-[12px]">
+            <thead className="sticky top-0 border-b border-[#252420] bg-[#131311] font-mono text-[9px] tracking-[0.14em] text-[#878379] uppercase">
               <tr>
-                <th className="px-2.5 py-1.5 font-medium">Severity</th>
-                <th className="px-2.5 py-1.5 font-medium">Drone</th>
-                <th className="px-2.5 py-1.5 font-medium">Type</th>
-                <th className="px-2.5 py-1.5 font-medium">Message</th>
-                <th className="px-2.5 py-1.5 font-medium">Created</th>
-                <th className="px-2.5 py-1.5 font-medium">State</th>
-                <th className="px-2.5 py-1.5 text-right font-medium">Ack</th>
+                <th className="px-3 py-2 font-medium">Severity</th>
+                <th className="px-3 py-2 font-medium">Drone</th>
+                <th className="px-3 py-2 font-medium">Type</th>
+                <th className="px-3 py-2 font-medium">Message</th>
+                <th className="px-3 py-2 font-medium">Created</th>
+                <th className="px-3 py-2 font-medium">State</th>
+                <th className="px-3 py-2 text-right font-medium">Ack</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#1e293b]">
+            <tbody className="divide-y divide-[#252420]">
               {alerts.map((alert) => {
                 const sev = ALERT_SEVERITY_META[alert.severity];
                 const droneName = drones[alert.drone_id]?.name ?? alert.drone_id.slice(0, 8);
                 return (
-                  <tr key={alert.id} className="hover:bg-[#141c26]">
-                    <td className="px-2.5 py-1.5">
+                  <tr key={alert.id} className="transition-colors hover:bg-[#171613]">
+                    <td className="px-3 py-2">
                       <span
-                        className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold ${sev.badgeClass}`}
+                        className={`rounded-[2px] border px-1.5 py-0.5 font-mono text-[9px] font-medium tracking-[0.08em] ${sev.badgeClass}`}
                       >
                         {sev.label}
                       </span>
                     </td>
-                    <td className="px-2.5 py-1.5 font-mono text-[11px] text-slate-200">
+                    <td className="px-3 py-2 font-mono text-[11px] text-[#ece9e1]">
                       {droneName}
                     </td>
-                    <td className="px-2.5 py-1.5 font-mono text-[11px] text-slate-300">
+                    <td className="px-3 py-2 font-mono text-[11px] text-[#a6a297]">
                       {alert.alert_type}
                     </td>
-                    <td className="px-2.5 py-1.5 text-slate-200">{alert.message}</td>
-                    <td className="px-2.5 py-1.5 font-mono text-[10px] text-slate-400 tabular-nums">
+                    <td className="px-3 py-2 text-[#ece9e1]">{alert.message}</td>
+                    <td className="px-3 py-2 font-mono text-[10px] text-[#878379] tabular-nums">
                       {formatUtcTime(alert.created_at)}
                     </td>
-                    <td className="px-2.5 py-1.5 font-mono text-[10px] tabular-nums">
+                    <td className="px-3 py-2 font-mono text-[10px] tabular-nums">
                       {alert.resolved_at ? (
-                        <span className="text-slate-400">
+                        <span className="text-[#878379]">
                           RESOLVED {formatUtcTime(alert.resolved_at)}
                         </span>
                       ) : (
-                        <span className="text-amber-300">ACTIVE</span>
+                        <span className="text-[#dfb367]">ACTIVE</span>
                       )}
                     </td>
-                    <td className="px-2.5 py-1.5 text-right">
+                    <td className="px-3 py-2 text-right">
                       {alert.acknowledged ? (
-                        <span className="font-mono text-[10px] text-emerald-400">
+                        <span className="font-mono text-[10px] text-[#7fc09a]">
                           ACK {formatUtcTime(alert.acknowledged_at)}
                         </span>
                       ) : (
@@ -105,7 +105,7 @@ export function AlertsPanel({ alerts, drones, onAcknowledge }: AlertsPanelProps)
                           type="button"
                           disabled={pendingId === alert.id}
                           onClick={() => void handleAck(alert.id)}
-                          className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
+                          className="rounded-[2px] border border-[#c99a4e]/50 px-2.5 py-0.5 font-mono text-[10px] tracking-[0.06em] text-[#d8b06c] uppercase transition-colors hover:bg-[#c99a4e]/15 disabled:opacity-45"
                         >
                           {pendingId === alert.id ? "Saving..." : "Acknowledge"}
                         </button>
