@@ -25,10 +25,10 @@ export function formatNumber(value: number | null | undefined, digits = 1, unit 
 }
 
 export function formatBatteryColor(pct: number | null | undefined): string {
-  if (pct === null || pct === undefined) return "bg-slate-600";
-  if (pct < 20) return "bg-rose-500";
-  if (pct < 40) return "bg-amber-400";
-  return "bg-emerald-500";
+  if (pct === null || pct === undefined) return "bg-[#4f4c45]";
+  if (pct < 20) return "bg-[#cf6358]";
+  if (pct < 40) return "bg-[#d4a14d]";
+  return "bg-[#68b287]";
 }
 
 export const LINK_STATUS_META: Record<
@@ -36,28 +36,28 @@ export const LINK_STATUS_META: Record<
   { label: string; badgeClass: string; dotClass: string; hex: string }
 > = {
   active_flight: {
-    label: "ACTIVE FLIGHT",
-    badgeClass: "border-sky-500/40 bg-sky-500/10 text-sky-300",
-    dotClass: "bg-sky-400",
-    hex: "#38bdf8",
+    label: "IN FLIGHT",
+    badgeClass: "border-[#c99a4e]/60 text-[#d8b06c]",
+    dotClass: "bg-[#c99a4e]",
+    hex: "#c99a4e",
   },
   online: {
     label: "ONLINE",
-    badgeClass: "border-emerald-500/40 bg-emerald-500/10 text-emerald-300",
-    dotClass: "bg-emerald-400",
-    hex: "#34d399",
+    badgeClass: "border-[#68b287]/50 text-[#7fc09a]",
+    dotClass: "bg-[#68b287]",
+    hex: "#68b287",
   },
   stale: {
     label: "STALE",
-    badgeClass: "border-amber-500/40 bg-amber-500/10 text-amber-300",
-    dotClass: "bg-amber-400",
-    hex: "#fbbf24",
+    badgeClass: "border-[#d4a14d]/50 text-[#dfb367]",
+    dotClass: "bg-[#d4a14d]",
+    hex: "#d4a14d",
   },
   offline: {
     label: "OFFLINE",
-    badgeClass: "border-slate-600/60 bg-slate-800/70 text-slate-400",
-    dotClass: "bg-slate-500",
-    hex: "#64748b",
+    badgeClass: "border-[#3a3832] text-[#878379]",
+    dotClass: "bg-[#5f5c54]",
+    hex: "#736f66",
   },
 };
 
@@ -69,32 +69,32 @@ export function connectionBadgeMeta(
     case "connected":
       return {
         label: "WS LIVE",
-        badgeClass: "border-emerald-500/40 bg-emerald-500/10 text-emerald-300",
-        dotClass: "bg-emerald-400",
+        badgeClass: "text-[#7fc09a]",
+        dotClass: "bg-[#68b287]",
       };
     case "connecting":
       return {
         label: "WS CONNECTING",
-        badgeClass: "border-sky-500/40 bg-sky-500/10 text-sky-300",
-        dotClass: "bg-sky-400",
+        badgeClass: "text-[#d8b06c]",
+        dotClass: "bg-[#c99a4e]",
       };
     case "reconnecting":
       return {
         label: attempt > 0 ? `WS RECONNECT #${attempt}` : "WS RECONNECTING",
-        badgeClass: "border-amber-500/40 bg-amber-500/10 text-amber-300",
-        dotClass: "bg-amber-400",
+        badgeClass: "text-[#dfb367]",
+        dotClass: "bg-[#d4a14d]",
       };
     case "unauthorized":
       return {
         label: "AUTH REQUIRED",
-        badgeClass: "border-rose-500/40 bg-rose-500/10 text-rose-300",
-        dotClass: "bg-rose-400",
+        badgeClass: "text-[#dc7d73]",
+        dotClass: "bg-[#cf6358]",
       };
     case "disconnected":
       return {
         label: "WS DISCONNECTED",
-        badgeClass: "border-slate-600 bg-slate-800 text-slate-300",
-        dotClass: "bg-slate-500",
+        badgeClass: "text-[#878379]",
+        dotClass: "bg-[#5f5c54]",
       };
   }
 }
@@ -102,14 +102,14 @@ export function connectionBadgeMeta(
 export const ALERT_SEVERITY_META: Record<AlertSeverity, { label: string; badgeClass: string }> = {
   critical: {
     label: "CRITICAL",
-    badgeClass: "border-rose-500/50 bg-rose-500/15 text-rose-300",
+    badgeClass: "border-[#cf6358]/60 text-[#dc7d73]",
   },
   warning: {
     label: "WARNING",
-    badgeClass: "border-amber-500/50 bg-amber-500/15 text-amber-300",
+    badgeClass: "border-[#d4a14d]/50 text-[#dfb367]",
   },
   info: {
     label: "INFO",
-    badgeClass: "border-sky-500/40 bg-sky-500/10 text-sky-300",
+    badgeClass: "border-[#3a3832] text-[#a6a297]",
   },
 };

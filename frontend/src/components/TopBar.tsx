@@ -15,15 +15,18 @@ interface KpiProps {
   label: string;
   value: string;
   accent?: string;
+  className?: string;
 }
 
-function KpiItem({ label, value, accent = "text-slate-100" }: KpiProps) {
+function KpiCell({ label, value, accent = "text-[#ece9e1]", className = "" }: KpiProps) {
   return (
-    <div className="flex flex-col border-l border-[#1e293b] px-3 py-1 first:border-l-0">
-      <span className="text-[10px] font-medium tracking-wider text-slate-400 uppercase">
+    <div className={`flex min-w-0 flex-col justify-center px-4 py-2 lg:px-5 ${className}`}>
+      <span className="font-mono text-[9px] font-medium tracking-[0.16em] text-[#878379] uppercase">
         {label}
       </span>
-      <span className={`font-mono text-sm font-semibold tabular-nums ${accent}`}>{value}</span>
+      <span className={`mt-0.5 font-mono text-[14px] font-medium tabular-nums ${accent}`}>
+        {value}
+      </span>
     </div>
   );
 }
@@ -39,93 +42,105 @@ export function TopBar({
   const ws = connectionBadgeMeta(connectionState, reconnectAttempt);
 
   return (
-    <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1e293b] bg-[#111821] px-4 py-2">
-      <div className="flex items-center gap-3">
-        <div className="flex items-center gap-2">
-          <span
-            className="inline-flex h-7 w-7 items-center justify-center rounded border border-sky-500/40 bg-sky-500/10 text-sky-300"
-            aria-hidden="true"
-          >
-            <svg viewBox="0 0 24 24" className="h-4 w-4 fill-current">
-              <path d="M12 2L4.5 20.29l.71.71L12 18l6.79 3 .71-.71z" />
+    <header className="shrink-0 border-b border-[#252420] bg-[#131311]">
+      {/* Primary command bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#252420] px-5 py-2.5">
+        <div className="flex items-center gap-4">
+          <div className="flex items-center gap-2.5">
+            <svg
+              viewBox="0 0 24 24"
+              className="h-4 w-4 shrink-0 text-[#c99a4e]"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              aria-hidden="true"
+            >
+              <path d="M12 3l6.5 16.5-6.5-3.5-6.5 3.5L12 3z" />
             </svg>
-          </span>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-sm font-semibold tracking-tight text-slate-100">AeroFleet</h1>
-              <span className="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                OPS
-              </span>
-            </div>
-            <p className="text-[10px] text-slate-400">Live Drone Telemetry Console</p>
+            <h1 className="text-[15px] font-medium tracking-[-0.015em] text-[#ece9e1]">
+              AeroFleet
+            </h1>
           </div>
+
+          <span className="hidden h-3.5 w-px bg-[#252420] sm:inline-block" aria-hidden="true" />
+          <span className="hidden font-mono text-[10px] tracking-[0.18em] text-[#878379] uppercase sm:inline">
+            Flight Operations
+          </span>
+
+          <span className="h-3.5 w-px bg-[#252420]" aria-hidden="true" />
+          <span
+            className={`inline-flex items-center gap-1.5 font-mono text-[10px] font-medium tracking-[0.12em] ${ws.badgeClass}`}
+            data-testid="ws-status-pill"
+          >
+            <span className={`h-1.5 w-1.5 rounded-full ${ws.dotClass}`} />
+            {ws.label}
+          </span>
         </div>
 
-        <span
-          className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[10px] font-semibold tracking-wide ${ws.badgeClass}`}
-          data-testid="ws-status-pill"
-        >
-          <span className={`h-1.5 w-1.5 rounded-full ${ws.dotClass}`} />
-          {ws.label}
-        </span>
+        <div className="flex items-center gap-4">
+          <div className="hidden text-right leading-tight md:block">
+            <div className="text-[12px] font-medium text-[#ece9e1]">{user.full_name}</div>
+            <div className="font-mono text-[10px] text-[#878379]">
+              {user.email} · <span className="uppercase">{user.role}</span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onRefresh}
+              className="rounded-[2px] border border-[#252420] px-2.5 py-1 font-mono text-[10px] tracking-[0.1em] text-[#a6a297] uppercase transition-colors hover:border-[#3a3832] hover:text-[#ece9e1]"
+            >
+              Refresh
+            </button>
+            <button
+              type="button"
+              onClick={onLogout}
+              className="rounded-[2px] border border-[#252420] px-2.5 py-1 font-mono text-[10px] tracking-[0.1em] text-[#a6a297] uppercase transition-colors hover:border-[#cf6358]/60 hover:text-[#dc7d73]"
+            >
+              Sign out
+            </button>
+          </div>
+        </div>
       </div>
 
-      <div className="flex flex-wrap items-center">
-        <KpiItem label="Drones" value={String(summary.totalDrones)} />
-        <KpiItem
+      {/* Hairline instrument strip */}
+      <div className="grid grid-cols-2 divide-x divide-y divide-[#252420] sm:grid-cols-4 lg:grid-cols-7 lg:divide-y-0">
+        <KpiCell label="Drones" value={String(summary.totalDrones)} />
+        <KpiCell
           label="Online"
           value={String(summary.onlineCount)}
-          accent={summary.onlineCount > 0 ? "text-emerald-400" : "text-slate-400"}
+          accent={summary.onlineCount > 0 ? "text-[#7fc09a]" : "text-[#878379]"}
         />
-        <KpiItem
+        <KpiCell
           label="Active Flights"
           value={String(summary.activeFlightCount)}
-          accent={summary.activeFlightCount > 0 ? "text-sky-400" : "text-slate-400"}
+          accent={summary.activeFlightCount > 0 ? "text-[#c99a4e]" : "text-[#878379]"}
         />
-        <KpiItem
+        <KpiCell
           label="Stale / Off"
           value={`${summary.staleCount}/${summary.offlineCount}`}
-          accent={summary.staleCount > 0 ? "text-amber-300" : "text-slate-300"}
+          accent={summary.staleCount > 0 ? "text-[#dfb367]" : "text-[#a6a297]"}
         />
-        <KpiItem
+        <KpiCell
           label="Avg Battery"
           value={formatNumber(summary.avgBatteryPct, 1, "%")}
           accent={
             summary.avgBatteryPct !== null && summary.avgBatteryPct < 25
-              ? "text-rose-400"
-              : "text-slate-100"
+              ? "text-[#dc7d73]"
+              : "text-[#ece9e1]"
           }
         />
-        <KpiItem
+        <KpiCell
           label="Open Alerts"
           value={String(summary.unacknowledgedAlerts)}
-          accent={summary.unacknowledgedAlerts > 0 ? "text-amber-300" : "text-slate-400"}
+          accent={summary.unacknowledgedAlerts > 0 ? "text-[#dfb367]" : "text-[#878379]"}
         />
-        <KpiItem label="Latest RX" value={formatUtcTime(summary.latestTelemetryAt)} />
-
-        <button
-          type="button"
-          onClick={onRefresh}
-          className="ml-3 rounded border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:border-slate-500 hover:bg-slate-700"
-        >
-          Refresh
-        </button>
-
-        <div className="ml-3 flex items-center gap-2 border-l border-[#1e293b] pl-3">
-          <div className="flex flex-col text-right leading-tight">
-            <span className="text-[11px] font-medium text-slate-200">{user.full_name}</span>
-            <span className="font-mono text-[10px] text-slate-400">
-              {user.email} · <span className="uppercase">{user.role}</span>
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={onLogout}
-            className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-300 transition-colors hover:border-rose-500/50 hover:bg-rose-950/40 hover:text-rose-200"
-          >
-            Sign out
-          </button>
-        </div>
+        <KpiCell
+          label="Latest RX"
+          value={formatUtcTime(summary.latestTelemetryAt)}
+          className="col-span-2 sm:col-span-2 lg:col-span-1"
+        />
       </div>
     </header>
   );

@@ -26,17 +26,18 @@ function createDroneMarkerIcon(
   const color = LINK_STATUS_META[status].hex;
   const rotation = headingDeg !== null && Number.isFinite(headingDeg) ? headingDeg : 0;
   const ring = selected
-    ? `<circle cx="16" cy="16" r="14" fill="none" stroke="#f8fafc" stroke-width="2" />`
-    : `<circle cx="16" cy="16" r="12" fill="rgba(11,15,20,0.75)" stroke="${color}" stroke-width="1.5" />`;
+    ? `<circle cx="18" cy="18" r="15" fill="rgba(12,12,11,0.55)" stroke="#ece9e1" stroke-width="1.25" />
+       <circle cx="18" cy="18" r="11" fill="none" stroke="#c99a4e" stroke-width="1" stroke-dasharray="2 2" />`
+    : `<circle cx="18" cy="18" r="11" fill="rgba(12,12,11,0.78)" stroke="${color}" stroke-width="1.25" />`;
 
   return L.divIcon({
     className: "af-drone-marker",
-    iconSize: [32, 32],
-    iconAnchor: [16, 16],
-    html: `<svg width="32" height="32" viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg">
+    iconSize: [36, 36],
+    iconAnchor: [18, 18],
+    html: `<svg width="36" height="36" viewBox="0 0 36 36" xmlns="http://www.w3.org/2000/svg">
       ${ring}
-      <g transform="rotate(${rotation.toFixed(1)} 16 16)">
-        <polygon points="16,6 22,22 16,19 10,22" fill="${color}" stroke="#0b0f14" stroke-width="1" />
+      <g transform="rotate(${rotation.toFixed(1)} 18 18)">
+        <polygon points="18,9 23.5,24 18,21 12.5,24" fill="${color}" stroke="#0c0c0b" stroke-width="0.9" />
       </g>
     </svg>`,
   });
@@ -62,7 +63,7 @@ function FitBoundsController({
       return;
     }
     const bounds = L.latLngBounds(positions);
-    map.fitBounds(bounds, { padding: [48, 48], maxZoom: 16, animate: false });
+    map.fitBounds(bounds, { padding: [52, 52], maxZoom: 16, animate: false });
   }, [map, positions, fitTrigger]);
 
   return null;
@@ -124,23 +125,37 @@ export function FleetMap({
 
   return (
     <section
-      className="af-map-container relative flex min-h-[340px] flex-col bg-[#0d131a]"
+      className="af-map-container relative flex h-[380px] min-h-[340px] flex-col overflow-hidden bg-[#0a0a09] lg:h-auto lg:min-h-0"
       aria-label="Live fleet map"
     >
-      <div className="absolute top-2.5 right-2.5 z-[500] flex items-center gap-2">
+      {/* Subtle optical corner ticks framing the cartographic instrument */}
+      <div
+        className="pointer-events-none absolute top-2 left-2 z-[450] h-2.5 w-2.5 border-t border-l border-[#a6a297]/40"
+        aria-hidden="true"
+      />
+      <div
+        className="pointer-events-none absolute top-2 right-2 z-[450] h-2.5 w-2.5 border-t border-r border-[#a6a297]/40"
+        aria-hidden="true"
+      />
+      <div
+        className="pointer-events-none absolute bottom-2 left-2 z-[450] h-2.5 w-2.5 border-b border-l border-[#a6a297]/40"
+        aria-hidden="true"
+      />
+
+      <div className="absolute top-3 right-3 z-[500] flex items-center gap-1.5">
         {mappedDrones.missingGpsCount > 0 && (
-          <span className="rounded border border-amber-500/40 bg-[#0b0f14]/90 px-2 py-1 font-mono text-[10px] text-amber-300">
-            {mappedDrones.missingGpsCount} without GPS fix
+          <span className="border border-[#d4a14d]/40 bg-[#0c0c0b]/92 px-2 py-1 font-mono text-[10px] tracking-[0.06em] text-[#dfb367]">
+            {mappedDrones.missingGpsCount} no GPS
           </span>
         )}
-        <span className="rounded border border-slate-700 bg-[#0b0f14]/90 px-2 py-1 font-mono text-[10px] text-slate-300">
+        <span className="border border-[#3a3832] bg-[#0c0c0b]/92 px-2 py-1 font-mono text-[10px] tracking-[0.06em] text-[#a6a297] tabular-nums">
           {mappedDrones.valid.length} mapped
         </span>
         {positions.length > 0 && (
           <button
             type="button"
             onClick={handleFitFleet}
-            className="rounded border border-slate-700 bg-[#111821]/95 px-2 py-1 font-mono text-[10px] text-slate-200 hover:border-slate-500 hover:bg-slate-800"
+            className="border border-[#3a3832] bg-[#131311]/95 px-2.5 py-1 font-mono text-[10px] tracking-[0.08em] text-[#ece9e1] uppercase transition-colors hover:border-[#c99a4e] hover:text-[#c99a4e]"
           >
             Fit Fleet
           </button>
@@ -164,7 +179,7 @@ export function FleetMap({
         {selectedTrack.length >= 2 && (
           <Polyline
             positions={selectedTrack}
-            pathOptions={{ color: "#38bdf8", weight: 2, opacity: 0.75 }}
+            pathOptions={{ color: "#c99a4e", weight: 1.75, opacity: 0.85 }}
           />
         )}
 
@@ -180,7 +195,7 @@ export function FleetMap({
                 click: () => onSelectDrone(drone.id),
               }}
             >
-              <Tooltip direction="top" offset={[0, -14]} className="af-drone-tooltip">
+              <Tooltip direction="top" offset={[0, -18]} className="af-drone-tooltip">
                 <span>
                   {drone.name} · {formatNumber(telemetry.altitude_m, 0, "m")} ·{" "}
                   {formatNumber(telemetry.battery_pct, 0, "%")}
@@ -192,8 +207,8 @@ export function FleetMap({
       </MapContainer>
 
       {mappedDrones.valid.length === 0 && (
-        <div className="pointer-events-none absolute inset-0 z-[450] flex items-center justify-center bg-[#0b0f14]/65">
-          <div className="rounded border border-slate-700 bg-[#111821] px-4 py-3 text-center text-xs text-slate-300">
+        <div className="pointer-events-none absolute right-0 bottom-10 left-0 z-[450] flex justify-center px-4">
+          <div className="border border-[#3a3832] bg-[#0c0c0b]/92 px-3.5 py-2 text-center font-mono text-[10px] tracking-[0.06em] text-[#a6a297]">
             Waiting for valid GPS telemetry fixes. Drones without GPS data are excluded from the map.
           </div>
         </div>
