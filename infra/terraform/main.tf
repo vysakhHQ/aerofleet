@@ -1,6 +1,32 @@
 locals {
-  name_prefix       = "${var.project_name}-${var.environment}"
-  availability_zone = data.aws_availability_zones.available.names[0]
+  name_prefix = "${var.project_name}-${var.environment}"
+  # Compact shell scripts at render time (strip blank lines, full-line # comments except
+  # shebangs, and leading/trailing whitespace) while keeping repo sources readable.
+  deploy_sh_compact = join("\n", [
+    for line in split("\n", replace(file("${path.module}/../deploy/deploy.sh"), "\r\n", "\n")) :
+    trimspace(line)
+    if trimspace(line) != "" && (startswith(trimspace(line), "#!") || !startswith(trimspace(line), "#"))
+  ])
+  rendered_user_data_raw = templatefile("${path.module}/templates/user_data.sh.tftpl", {
+    domain_name    = var.domain_name
+    acme_email     = var.acme_email
+    app_repo_url   = var.app_repo_url
+    app_git_ref    = var.app_git_ref
+    data_volume_id = aws_ebs_volume.data.id
+    swap_size_gb   = var.swap_size_gb
+    deploy_sh      = local.deploy_sh_compact
+  })
+  rendered_user_data_compact = join("\n", [
+    for line in split("\n", replace(local.rendered_user_data_raw, "\r\n", "\n")) :
+    trimspace(line)
+    if trimspace(line) != "" && (startswith(trimspace(line), "#!") || !startswith(trimspace(line), "#"))
+  ])
+  rendered_user_data_base64 = base64gzip(local.rendered_user_data_compact)
+  # Exact decoded byte length of the gzip payload (EC2 enforces a 16,384-byte limit
+  # on user_data after base64 decoding).
+  user_data_gzip_bytes = (length(local.rendered_user_data_base64) / 4) * 3 - (
+    endswith(local.rendered_user_data_base64, "==") ? 2 : (endswith(local.rendered_user_data_base64, "=") ? 1 : 0)
+  )
 }
 
 data "aws_availability_zones" "available" {
@@ -52,7 +78,7 @@ resource "aws_internet_gateway" "main" {
 resource "aws_subnet" "public" {
   vpc_id                  = aws_vpc.main.id
   cidr_block              = var.public_subnet_cidr
-  availability_zone       = local.availability_zone
+  availability_zone       = var.availability_zone
   map_public_ip_on_launch = false
 
   tags = {
@@ -179,7 +205,7 @@ resource "aws_key_pair" "admin" {
 }
 
 resource "aws_ebs_volume" "data" {
-  availability_zone = aws_subnet.public.availability_zone
+  availability_zone = var.availability_zone
   size              = var.data_volume_size_gb
   type              = "gp3"
   encrypted         = true
@@ -216,17 +242,23 @@ resource "aws_instance" "app" {
     delete_on_termination = true
   }
 
-  user_data = templatefile("${path.module}/templates/user_data.sh.tftpl", {
-    domain_name    = var.domain_name
-    acme_email     = var.acme_email
-    app_repo_url   = var.app_repo_url
-    app_git_ref    = var.app_git_ref
-    data_volume_id = aws_ebs_volume.data.id
-    swap_size_gb   = var.swap_size_gb
-  })
+  # Gzip-compress rendered bootstrap (cloud-init decompresses gzip natively on Ubuntu 24.04)
+  # to stay within EC2's 16,384-byte pre-base64 user_data limit without dropping safeguards.
+  user_data_base64 = local.rendered_user_data_base64
 
   # Prevent template edits from implicitly replacing a running instance.
   user_data_replace_on_change = false
+
+  lifecycle {
+    # Prevent routine Canonical Ubuntu AMI refreshes (most_recent = true) from
+    # forcing EC2 replacement. Perform AMI upgrades deliberately (see README.md).
+    ignore_changes = [ami]
+
+    precondition {
+      condition     = local.user_data_gzip_bytes <= 16384
+      error_message = "Rendered gzip-compressed user_data (${local.user_data_gzip_bytes} bytes) exceeds EC2's 16,384-byte pre-base64 limit. Externalize scripts out of user_data.sh.tftpl instead of raising this limit."
+    }
+  }
 
   tags = {
     Name = "${local.name_prefix}-host"

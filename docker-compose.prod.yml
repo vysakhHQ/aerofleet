@@ -1,24 +1,37 @@
 # Production override for AeroFleet.
 # Usage (behind an HTTPS reverse proxy / TLS terminator):
-#   docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#   Build:   docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml build migrate backend frontend
+#   DB:      docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml up -d --wait db
+#   Migrate: docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml run --rm --no-deps migrate
+#   Start:   docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml up -d --no-build --no-deps backend frontend
 
 services:
   db:
     restart: always
+    stop_grace_period: 30s
+    mem_limit: ${DB_MEM_LIMIT:-512m}
     security_opt:
       - no-new-privileges:true
 
   migrate:
+    mem_limit: ${MIGRATE_MEM_LIMIT:-256m}
     security_opt:
       - no-new-privileges:true
 
   backend:
     restart: always
+    mem_limit: ${BACKEND_MEM_LIMIT:-512m}
     read_only: true
     tmpfs:
       - /tmp
     security_opt:
       - no-new-privileges:true
+    # Remove the base implicit migrate dependency in production so deploy.sh executes
+    # migrations explicitly (after pre-migration backup and stopping backend) and
+    # code-only rollbacks never run an older Alembic revision against a newer schema.
+    depends_on: !override
+      db:
+        condition: service_healthy
     environment:
       APP_ENV: production
       DEBUG: "false"
@@ -28,6 +41,7 @@ services:
 
   frontend:
     restart: always
+    mem_limit: ${FRONTEND_MEM_LIMIT:-128m}
     read_only: true
     tmpfs:
       - /tmp

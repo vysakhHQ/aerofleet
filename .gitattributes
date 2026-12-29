@@ -1,0 +1,3 @@
+# Ensure shell scripts and cloud-init templates always check out with LF endings.
+*.sh text eol=lf
+*.sh.tftpl text eol=lf

@@ -9,6 +9,25 @@ variable "aws_region" {
   }
 }
 
+variable "availability_zone" {
+  description = "Required explicit AWS Availability Zone inside aws_region for the public subnet, EC2 host, and encrypted EBS data volume (no default; avoids implicit selection of available.names[0])."
+  type        = string
+
+  validation {
+    condition = (
+      can(regex("^[a-z]{2}(-[a-z]+)+-[0-9]+[a-z]$", var.availability_zone)) &&
+      startswith(var.availability_zone, var.aws_region) &&
+      length(var.availability_zone) == length(var.aws_region) + 1
+    )
+    error_message = "availability_zone must be an explicit, non-empty AWS Availability Zone inside aws_region (for example, us-east-1a for us-east-1; no empty values, placeholders, or cross-region zones)."
+  }
+
+  validation {
+    condition     = contains(data.aws_availability_zones.available.names, var.availability_zone)
+    error_message = "availability_zone must be one of the currently available Availability Zones in aws_region (${join(", ", data.aws_availability_zones.available.names)})."
+  }
+}
+
 variable "environment" {
   description = "Deployment environment label used for naming and tags."
   type        = string
@@ -98,17 +117,23 @@ variable "swap_size_gb" {
 }
 
 variable "enable_ssh" {
-  description = "When true, creates a security group rule allowing TCP 22 from admin_ssh_cidr. Disable to rely exclusively on AWS SSM Session Manager."
+  description = "When true, opens TCP 22 from admin_ssh_cidr and registers ssh_public_key. Disabled by default in favor of keyless AWS SSM Session Manager."
   type        = bool
-  default     = true
+  default     = false
 }
 
 variable "admin_ssh_cidr" {
-  description = "Restricted administrator IPv4 CIDR allowed to reach SSH (TCP 22). Strongly recommended: a single /32 address. Open CIDRs broader than /16 and 0.0.0.0/0 are rejected."
+  description = "Restricted administrator IPv4 CIDR allowed to reach SSH (TCP 22) when enable_ssh is true (prefer a single /32 address). Leave empty when SSH is disabled. Open CIDRs broader than /16 and 0.0.0.0/0 are rejected."
   type        = string
+  default     = ""
 
   validation {
-    condition = (
+    condition     = !var.enable_ssh || trimspace(var.admin_ssh_cidr) != ""
+    error_message = "admin_ssh_cidr must be set to a restricted IPv4 CIDR (for example, 203.0.113.10/32) when enable_ssh is true."
+  }
+
+  validation {
+    condition = trimspace(var.admin_ssh_cidr) == "" || (
       can(regex("^[0-9]+(\\.[0-9]+){3}/[0-9]+$", var.admin_ssh_cidr)) &&
       can(cidrhost(var.admin_ssh_cidr, 0)) &&
       var.admin_ssh_cidr != "0.0.0.0/0" &&
@@ -119,13 +144,28 @@ variable "admin_ssh_cidr" {
 }
 
 variable "ssh_public_key" {
-  description = "Optional SSH public key (OpenSSH format) to register an EC2 key pair when enable_ssh is true. Never pass a private key."
+  description = "OpenSSH public key required when enable_ssh is true (leave empty when SSH is disabled). Never pass a private key."
   type        = string
   default     = ""
 
   validation {
     condition     = trimspace(var.ssh_public_key) == "" || !strcontains(var.ssh_public_key, "PRIVATE KEY")
     error_message = "ssh_public_key must be a public key, never a private key."
+  }
+
+  validation {
+    condition     = !var.enable_ssh || trimspace(var.ssh_public_key) != ""
+    error_message = "ssh_public_key must be set to a valid OpenSSH public key when enable_ssh is true."
+  }
+
+  validation {
+    condition = trimspace(var.ssh_public_key) == "" || can(
+      regex(
+        "^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\\.com)\\s+[A-Za-z0-9+/=]+(\\s+.*)?$",
+        trimspace(var.ssh_public_key)
+      )
+    )
+    error_message = "ssh_public_key must be a valid single-line OpenSSH public key (for example, ssh-ed25519 AAAA... user@host)."
   }
 }
 
@@ -167,13 +207,12 @@ variable "app_repo_url" {
 }
 
 variable "app_git_ref" {
-  description = "Git branch, tag, or commit checked out in /opt/aerofleet/app."
+  description = "Immutable full 40-character lowercase hexadecimal Git commit SHA deployed to /opt/aerofleet/app in detached HEAD mode (no moving branches or tags)."
   type        = string
-  default     = "main"
 
   validation {
-    condition     = can(regex("^[A-Za-z0-9._/-]+$", var.app_git_ref))
-    error_message = "app_git_ref may only contain letters, digits, '.', '_', '/', and '-'."
+    condition     = can(regex("^[0-9a-f]{40}$", var.app_git_ref))
+    error_message = "app_git_ref must be a full 40-character lowercase hexadecimal Git commit SHA (no branch names, tags, or CHANGE_ME placeholders)."
   }
 }
 

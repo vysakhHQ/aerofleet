@@ -274,3 +274,75 @@ def test_cors_origins_parsing_and_wildcard_rejected() -> None:
                 jwt_secret_key=VALID_JWT_SECRET,
                 cors_allowed_origins=bad_origin,
             )
+
+
+def test_database_url_rejects_malformed_and_whitespace() -> None:
+    secret_marker = "super-secret-unencoded-value"
+    bad_urls = [
+        f"postgresql+asyncpg://user:{secret_marker} @db:5432/aerofleet",
+        f"postgresql+asyncpg://user:{secret_marker}:extra@db:badport/aerofleet",
+        "postgresql+asyncpg://user:secret@/aerofleet",
+        "postgresql+asyncpg://user:secret@db:5432/",
+    ]
+    for bad_url in bad_urls:
+        with pytest.raises(ValidationError) as exc_info:
+            Settings(
+                _env_file=None,
+                database_url=bad_url,
+                api_key_pepper=VALID_PEPPER,
+                jwt_secret_key=VALID_JWT_SECRET,
+            )
+        # Custom error messages must not echo the raw password/URL.
+        assert all(secret_marker not in err["msg"] for err in exc_info.value.errors())
+
+
+def test_production_blocks_missing_weak_and_placeholder_credentials_and_origins() -> None:
+    for bad_db in (
+        "postgresql+asyncpg://db:5432/aerofleet",
+        "postgresql+asyncpg://aerofleet:@db:5432/aerofleet",
+        "postgresql+asyncpg://aerofleet:password@db:5432/aerofleet",
+        "postgresql+asyncpg://aerofleet:postgres@db:5432/aerofleet",
+        "postgresql+asyncpg://aerofleet:REPLACE_ME_DB_PASS@db:5432/aerofleet",
+        "postgresql+asyncpg://aerofleet:REPLACE%5FME@db:5432/aerofleet",
+    ):
+        with pytest.raises(ValidationError, match="DATABASE_URL"):
+            Settings(
+                _env_file=None,
+                app_env="production",
+                database_url=bad_db,
+                api_key_pepper=VALID_PEPPER,
+                jwt_secret_key=VALID_JWT_SECRET,
+            )
+
+    with pytest.raises(ValidationError, match="API_KEY_PEPPER|placeholder"):
+        Settings(
+            _env_file=None,
+            app_env="production",
+            database_url=VALID_DB,
+            api_key_pepper="REPLACE_ME_WITH_AT_LEAST_32_RANDOM_CHARS",
+            jwt_secret_key=VALID_JWT_SECRET,
+        )
+
+    with pytest.raises(ValidationError, match="JWT_SECRET_KEY|placeholder"):
+        Settings(
+            _env_file=None,
+            app_env="production",
+            database_url=VALID_DB,
+            api_key_pepper=VALID_PEPPER,
+            jwt_secret_key="REPLACE_ME_WITH_DIFFERENT_32_RANDOM_CHARS",
+        )
+
+    for bad_origin in (
+        "https://CHANGE_ME_DOMAIN.example.com",
+        "https://REPLACE_ME.example.com",
+        "https://YOUR_DOMAIN.example.com",
+    ):
+        with pytest.raises(ValidationError, match="CORS_ALLOWED_ORIGINS"):
+            Settings(
+                _env_file=None,
+                app_env="production",
+                database_url=VALID_DB,
+                api_key_pepper=VALID_PEPPER,
+                jwt_secret_key=VALID_JWT_SECRET,
+                cors_allowed_origins=bad_origin,
+            )
